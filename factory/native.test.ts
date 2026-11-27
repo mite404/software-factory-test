@@ -49,6 +49,7 @@ import {
   factoryEvents,
   factoryRecords,
   factoryStatus,
+  fullyVerified,
   openPersistence,
   runStage,
   type DefinitionPin,
@@ -738,12 +739,23 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   const owner = "T-owner";
   const worker = "T-prepared";
   const request = { ticket: "A", branch: "release", revision };
+  const rollup = (
+    attempt: number,
+    status: "pending" | "passed" | "failed",
+  ) => ({
+    revision,
+    required: ["test", "lint"],
+    checks: [
+      { name: "test", attempt, id: `test-${attempt}`, status },
+      { name: "lint", attempt: 1, id: "lint-1", status: "passed" as const },
+    ],
+  });
   let registrationCalls = 0;
   const subscriptions = new Map<string, string>();
   const adapter: NonNullable<NativeHost["remoteMonitoring"]> = {
     repository: "fixture/disposable",
     async ci() {
-      return quality(revision, "pending");
+      return rollup(1, "pending");
     },
     async subscription(target) {
       return subscriptions.get(target.coordinator) ?? null;
@@ -829,29 +841,39 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   expect(registrationCalls).toBe(2);
   subscriptions.clear();
   adapter.ci = async () => ({
-    ...quality(revision, "passed", 2),
-    required: ["quality", "integration"],
+    ...rollup(2, "failed"),
+    checks: rollup(2, "failed").checks.slice(0, 1),
   });
-  await f.factory().tick("reconcile", "T-new");
-  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
+  const reconcile = async () => {
+    await f.factory().tick("reconcile", "T-new");
+    return factoryStatus(engine.directory);
+  };
+  const incomplete = await reconcile();
+  expect(fullyVerified(incomplete.runs.A, incomplete.publications?.A)).toBe(
+    false,
+  );
+  adapter.ci = async () => rollup(1, "passed");
+  const stale = await reconcile();
+  expect(fullyVerified(stale.runs.A, stale.publications?.A)).toBe(false);
+  expect(incomplete.publications?.A?.ci).toMatchObject({
     available: false,
-    checks: [{ status: "pending", attempt: 1 }],
+    checks: expect.arrayContaining([
+      { name: "test", status: "failed", attempt: 2, id: "test-2" },
+    ]),
   });
   subscriptions.clear();
-  adapter.ci = async () => quality(revision, "passed", 2);
-  await f.factory().tick("reconcile", "T-new");
-  await f.factory().tick("reconcile", "T-new");
-  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
-    available: true,
-    checks: [{ status: "passed", id: "quality-2" }],
-  });
+  adapter.ci = async () => rollup(3, "passed");
+  const fresh = await reconcile();
+  expect(fullyVerified(fresh.runs.A, fresh.publications?.A)).toBe(true);
   adapter.ci = async () => {
     throw new Error("CI read offline after terminal result");
   };
   await f.factory().tick("reconcile", "T-new");
   expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
     available: false,
-    checks: [{ status: "passed", id: "quality-2" }],
+    checks: expect.arrayContaining([
+      { name: "test", status: "passed", attempt: 3, id: "test-3" },
+    ]),
   });
   expect(registrationCalls).toBe(3);
   expect(f.counts()).toEqual({ creates: 0, sends: 0 });

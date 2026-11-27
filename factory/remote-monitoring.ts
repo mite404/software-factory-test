@@ -10,7 +10,12 @@ type Check = {
   id: string;
   status: "pending" | "passed" | "failed";
 };
-type CI = { available: boolean; checks?: Check[]; coverage: Coverage };
+type CI = {
+  available: boolean;
+  // Latest attributable attempt per check, even when the current rollup is incomplete.
+  checks?: Check[];
+  coverage: Coverage;
+};
 
 export type Publication = {
   repository: string;
@@ -171,53 +176,59 @@ async function coverage(
   return { ...prior, status: "unavailable" };
 }
 
-function currentChecks(
-  required: string[],
-  checks: Check[],
-  prior: Check[] = [],
-) {
-  if (!validChecks(checks) || !Array.isArray(required)) return false;
+function currentAttempt(check: Check, prior: Check | undefined) {
+  return (
+    !prior ||
+    check.attempt > prior.attempt ||
+    (check.attempt === prior.attempt &&
+      check.id === prior.id &&
+      (prior.status === "pending" || check.status === prior.status))
+  );
+}
+
+function reconcileChecks(ci: CI, required: string[], checks: Check[]) {
+  if (!Array.isArray(required) || !validChecks(checks)) return;
   const names = new Set(required);
   if (
     names.size !== required.length ||
-    names.size !== checks.length ||
-    !checks.every(({ name }) => names.has(name))
+    ![...names].every((name) => matches(name, identifier))
   )
-    return false;
-  return prior.every((previous) => {
-    const check = checks.find(({ name }) => previous.name === name);
-    return (
-      check &&
-      (check.attempt > previous.attempt ||
-        (check.attempt === previous.attempt &&
-          check.id === previous.id &&
-          (previous.status === "pending" || check.status === previous.status)))
-    );
-  });
+    return;
+
+  const latest = new Map(ci.checks?.map((check) => [check.name, check]));
+  const attributable = checks.filter(({ name }) => names.has(name));
+  const current = attributable.filter((check) =>
+    currentAttempt(check, latest.get(check.name)),
+  );
+  for (const check of current) latest.set(check.name, check);
+
+  // Carried-forward rows protect against stale attempts but cannot complete this read.
+  const incomplete = attributable.length < names.size;
+  const available =
+    current.length === names.size &&
+    current.length === checks.length &&
+    current.length === latest.size;
+  const known = [...latest.values()].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  return {
+    ci: { ...ci, available, checks: known.length ? known : undefined },
+    incomplete,
+  };
 }
 
-async function ciEvidence(
-  adapter: RemoteMonitoring,
-  publication: Publication,
-): Promise<CI> {
+async function ciEvidence(adapter: RemoteMonitoring, publication: Publication) {
   const { revision, ci } = publication;
   try {
     const evidence = await adapter.ci(revision);
-    if (
-      evidence.revision === revision &&
-      currentChecks(evidence.required, evidence.checks, ci.checks)
-    )
-      return {
-        ...ci,
-        available: true,
-        checks: [...evidence.checks].sort((a, b) =>
-          a.name.localeCompare(b.name),
-        ),
-      };
+    if (evidence.revision === revision) {
+      const result = reconcileChecks(ci, evidence.required, evidence.checks);
+      if (result) return result;
+    }
   } catch {
     // Only current, attributable evidence can clear a monitoring gap.
   }
-  return { ...ci, available: false };
+  return { ci: { ...ci, available: false }, incomplete: false };
 }
 
 async function reviewFinding(
@@ -244,9 +255,11 @@ export async function reconcilePublication(
   publication: Publication,
 ): Promise<Publication> {
   const { coordinator, revision, branch, review } = publication;
-  const ci = await ciEvidence(adapter, publication);
+  const { ci, incomplete } = await ciEvidence(adapter, publication);
   const needsCoverage =
-    !ci.checks || ci.checks.some(({ status }) => status === "pending");
+    incomplete ||
+    !ci.checks ||
+    ci.checks.some(({ status }) => status === "pending");
   return {
     ...publication,
     ci: {
