@@ -704,6 +704,7 @@ async function preparationFixture(
     host,
     factory,
     git,
+    tools,
     notifications,
     notices,
     counts: () => ({ creates, sends }),
@@ -714,6 +715,18 @@ afterEach(async () => {
   for (const root of preparationRoots.splice(0))
     await rm(root, { recursive: true, force: true });
 });
+
+function quality(
+  revision: string,
+  status: "pending" | "passed" | "failed",
+  attempt = 1,
+) {
+  return {
+    revision,
+    required: ["quality"],
+    checks: [{ name: "quality", status, attempt, id: `quality-${attempt}` }],
+  };
+}
 
 test("a confirmed push survives an ambiguous monitoring registration and restart", async () => {
   const f = await preparationFixture(() => "");
@@ -730,14 +743,17 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   const adapter: NonNullable<NativeHost["remoteMonitoring"]> = {
     repository: "fixture/disposable",
     async ci() {
-      return { revision, status: "pending" };
+      return quality(revision, "pending");
     },
     async subscription(target) {
-      return subscriptions.get(target.kind) ?? null;
+      return subscriptions.get(target.coordinator) ?? null;
     },
     async subscribe(target) {
       registrationCalls++;
-      subscriptions.set(target.kind, "fixture-subscription");
+      subscriptions.set(
+        target.coordinator,
+        `${target.coordinator}-subscription`,
+      );
       throw new Error("Connection lost after creating subscription");
     },
   };
@@ -763,7 +779,7 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     revision,
     worker,
     coordinator: owner,
-    ci: { status: "unavailable" },
+    ci: { available: true, coverage: { status: "unavailable" } },
   });
   await rejects(engine.recordPublication(request, worker), /cannot control/i);
   const dashboard = startDashboard({ root: f.root, port: 0 });
@@ -775,9 +791,11 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
       counts: { accepted: 0 },
       tasks: [
         {
+          stage: "published",
           publication: {
             status: "published",
-            ci: "unavailable",
+            ci: "pending",
+            ciCoverage: "unavailable",
             fullyVerified: false,
           },
           evidence: { acceptance: null },
@@ -789,20 +807,53 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   }
   await f.factory().tick("reconcile", owner);
   await f.factory().tick("reconcile", owner);
-  expect(factoryStatus(engine.directory).publications?.A?.ci).toEqual({
+  expect(factoryStatus(engine.directory).publications?.A?.ci.coverage).toEqual({
     status: "watching",
-    subscription: "fixture-subscription",
+    subscription: "T-owner-subscription",
   });
   expect(registrationCalls).toBe(1);
+  f.host.state = async () => "idle";
+  const moved = await f
+    .factory()
+    .handoff({ owner, decision: "Take over monitoring" }, "T-new", f.tools);
+  expect(moved.publications?.A).toMatchObject({
+    coordinator: "T-new",
+    ci: { available: false, coverage: { status: "unavailable" } },
+  });
+  await f.factory().tick("reconcile", "T-new");
+  await f.factory().tick("reconcile", "T-new");
+  expect(factoryStatus(engine.directory).publications?.A?.ci.coverage).toEqual({
+    status: "watching",
+    subscription: "T-new-subscription",
+  });
+  expect(registrationCalls).toBe(2);
   subscriptions.clear();
-  adapter.ci = async () => ({ revision, status: "passed", check: "quality-2" });
-  await f.factory().tick("reconcile", owner);
-  await f.factory().tick("reconcile", owner);
-  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
-    status: "passed",
-    check: "quality-2",
+  adapter.ci = async () => ({
+    ...quality(revision, "passed", 2),
+    required: ["quality", "integration"],
   });
-  expect(registrationCalls).toBe(1);
+  await f.factory().tick("reconcile", "T-new");
+  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
+    available: false,
+    checks: [{ status: "pending", attempt: 1 }],
+  });
+  subscriptions.clear();
+  adapter.ci = async () => quality(revision, "passed", 2);
+  await f.factory().tick("reconcile", "T-new");
+  await f.factory().tick("reconcile", "T-new");
+  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
+    available: true,
+    checks: [{ status: "passed", id: "quality-2" }],
+  });
+  adapter.ci = async () => {
+    throw new Error("CI read offline after terminal result");
+  };
+  await f.factory().tick("reconcile", "T-new");
+  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
+    available: false,
+    checks: [{ status: "passed", id: "quality-2" }],
+  });
+  expect(registrationCalls).toBe(3);
   expect(f.counts()).toEqual({ creates: 0, sends: 0 });
   expect(f.git("ls-remote", "origin", "refs/heads/release")).toBe(
     `${revision}\trefs/heads/release`,
@@ -857,13 +908,15 @@ test("current remote findings return to the original worker and a repair needs f
     checks: [],
   });
   let reviewHead = revision;
+  let reviewOffline = false;
   const subscribed = new Map<string, string>();
   f.host.remoteMonitoring = {
     repository: "fixture/disposable",
     async ci() {
-      return { revision, status: "passed", check: "quality-1" };
+      return quality(revision, "pending");
     },
     async review() {
+      if (reviewOffline) throw new Error("offline");
       return {
         revision: reviewHead,
         finding: reviewHead === revision ? "review-123" : null,
@@ -882,9 +935,41 @@ test("current remote findings return to the original worker and a repair needs f
     "T-owner",
   );
   expect(first.publications?.A).toMatchObject({
-    ci: { status: "passed" },
+    ci: { available: true, checks: [{ status: "pending" }] },
     review: { coverage: { status: "watching" }, finding: "review-123" },
   });
+  reviewOffline = true;
+  f.host.remoteMonitoring.ci = async () => quality(revision, "failed", 2);
+  const failed = await engine.recordPublication(
+    { ...request, revision },
+    "T-owner",
+  );
+  expect(failed.publications?.A?.ci.checks?.[0]?.status).toBe("failed");
+  f.host.remoteMonitoring.ci = async () => quality(revision, "passed");
+  const stale = await engine.recordPublication(
+    { ...request, revision },
+    "T-owner",
+  );
+  expect(stale.publications?.A).toMatchObject({
+    ci: {
+      available: false,
+      checks: [{ status: "failed", attempt: 2 }],
+      coverage: { status: "watching" },
+    },
+    review: {
+      available: false,
+      finding: "review-123",
+      coverage: { status: "watching" },
+    },
+  });
+  reviewOffline = false;
+  f.git("commit", "--allow-empty", "-qm", "unrelated integration advance");
+  const dirty = join(f.root, "untracked");
+  await writeFile(dirty, "hold repair without sending");
+  const held = await f.factory().tick("reconcile");
+  expect(held.publications?.A?.repairHold).toBe("checkpoint-not-ready");
+  expect(f.counts()).toEqual({ creates: 1, sends: 1 });
+  await rm(dirty);
   const repair = await f.factory().tick("reconcile");
   expect(repair.runs.A).toMatchObject({
     kind: "running",
@@ -896,12 +981,14 @@ test("current remote findings return to the original worker and a repair needs f
   );
   await f.factory().tick("reconcile");
   expect(f.counts()).toEqual({ creates: 1, sends: 2 });
-  const repaired = await report(2, "repair");
-  expect((await f.factory().tick("reconcile")).runs.A).toMatchObject({
+  const workerRevision = await report(2, "repair");
+  const landed = (await f.factory().tick("reconcile")).runs.A;
+  expect(landed).toMatchObject({
     kind: "done",
-    revision: repaired,
     attempt: 2,
   });
+  const repaired = f.git("rev-parse", "HEAD");
+  expect(repaired).not.toBe(workerRevision);
   f.git("push", "origin", "HEAD:refs/heads/release");
   const next = await engine.recordPublication(
     { ...request, revision: repaired },
@@ -909,16 +996,13 @@ test("current remote findings return to the original worker and a repair needs f
   );
   expect(next.publications?.A).toMatchObject({
     revision: repaired,
-    ci: { status: "unavailable" },
+    ci: { available: false },
   });
   reviewHead = repaired;
-  f.host.remoteMonitoring.ci = async () => ({
-    revision: repaired,
-    status: "pending",
-  });
+  f.host.remoteMonitoring.ci = async () => quality(repaired, "pending");
   expect((await f.factory().tick("reconcile")).publications?.A).toMatchObject({
     revision: repaired,
-    ci: { status: "watching" },
+    ci: { coverage: { status: "watching" } },
     review: { finding: null },
   });
   expect([...subscribed.keys()].sort()).toEqual(["ci", "pr-comments"]);

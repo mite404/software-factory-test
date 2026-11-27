@@ -57,6 +57,7 @@ import type { Executor } from "./executor";
 import type { DeliveryIntent } from "./delivery";
 import { greenMergeCheck, type readPullRequest } from "./github";
 import {
+  ciStatus,
   publicationRequest,
   reconcilePublication,
   type Publication,
@@ -2398,13 +2399,24 @@ function publicationMatches(
 function publicationFeedback(publication: Publication) {
   const { ci, review } = publication;
   return [
-    ci.status === "failed" ? `CI check ${ci.check} failed` : null,
-    review?.finding
+    ciStatus(ci) === "failed"
+      ? `CI checks failed: ${ci.checks
+          ?.filter((check) => check.status === "failed")
+          .map((check) => check.name)
+          .join(", ")}`
+      : null,
+    review?.available && review.finding
       ? `PR #${review.pr} review ${review.finding} requested changes`
       : null,
   ]
     .filter(Boolean)
     .join("; ");
+}
+
+function remoteRepairBase(root: string, revision: string) {
+  return (
+    descends(root, revision, "HEAD") && !git(root, "status", "--porcelain")
+  );
 }
 
 function requirePublicationIdentity(
@@ -2731,6 +2743,15 @@ function transferOwnership(
   state.foreman ??= { notes: [], handoffs: [] };
   state.foreman.handoffs.push({ at, from, to, decision, clear: "pending" });
   state.owner = to;
+  for (const publication of Object.values(state.publications ?? {})) {
+    publication.coordinator = to;
+    publication.ci.available = false;
+    publication.ci.coverage = { status: "unavailable" };
+    if (publication.review) {
+      publication.review.available = false;
+      publication.review.coverage = { status: "unavailable" };
+    }
+  }
   for (const run of Object.values(state.runs)) {
     if (run.kind === "done" || !run.incident) continue;
     run.incident.owner = to;
@@ -3730,18 +3751,23 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           ? preflightCheckpoint(task, blocked, report)
           : legacyRepairCheckpoint(task, blocked, report);
       }
-      async function verifyRepair(repair: Extract<Run, { kind: "running" }>) {
+      async function verifyRepair(
+        ticket: string,
+        repair: Extract<Run, { kind: "running" }>,
+      ) {
         if ((await observe(repair.thread)) !== "idle")
           throw new Error(
             "Original worker must be observed idle before repair",
           );
         requireWorktree(root, repair.worktree);
-        // With two lanes the other lane lands while this worker repairs; acceptance rebases
-        // its next candidate. A single lane keeps refusing a moved base, as before lanes.
+        const published = state.publications?.[ticket];
+        const remoteRepair =
+          published?.revision === repair.base &&
+          published.worker === repair.thread;
+        // Two lanes and post-publication repairs can rebase onto a descendant at acceptance.
         if (
-          git(root, "status", "--porcelain") ||
-          !(config.lightWorker
-            ? descends(root, repair.base, "HEAD")
+          !(config.lightWorker || remoteRepair
+            ? remoteRepairBase(root, repair.base)
             : unchanged(root, repair.base)) ||
           git(repair.worktree, "status", "--porcelain")
         )
@@ -3783,7 +3809,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           checkpoint = { ...repair, base };
           feedback += `\nRebase onto ${base} before submitting the next candidate.`;
         }
-        await verifyRepair(checkpoint);
+        await verifyRepair(ticket, checkpoint);
         requireHumanResume("resume", state, owner, request);
         const confirmation = request.humanConfirmation;
         state.runs[ticket] = {
@@ -4113,7 +4139,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         const automaticReportRepair =
           run.rejectedBy === "report" &&
           run.rejectedAttempt === run.attempt - 1;
-        if (run.feedback && !automaticReportRepair) await verifyRepair(run);
+        if (run.feedback && !automaticReportRepair)
+          await verifyRepair(task.id, run);
         const lessons = relevantHandoff(task, run);
         if (lessons.length) run.handoffLessons = lessons.map(({ id }) => id);
         else delete run.handoffLessons;
@@ -5472,7 +5499,11 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const feedback = publicationFeedback(publication);
           if (!feedback) continue;
           const worktree = await remoteRepairWorktree(task.id, run);
-          if (!worktree) continue;
+          if (!worktree) {
+            holdRemoteRepair(task.id, publication, feedback);
+            continue;
+          }
+          delete publication.repairHold;
           const repair = {
             kind: "running" as const,
             thread: run.thread,
@@ -5492,7 +5523,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             task,
             repair,
             diagnostic,
-            publication.ci.status === "failed" ? "gate" : "review",
+            ciStatus(publication.ci) === "failed" ? "gate" : "review",
             diagnostic,
             true,
           );
@@ -5505,14 +5536,28 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         if (
           !fullyVerified(run) ||
           laneHeld(state.runs, runLane(run), "resume", twoLanes, ticket) ||
-          !unchanged(root, run.revision) ||
+          !remoteRepairBase(root, run.revision) ||
           (await observe(run.thread)) !== "idle"
         )
           return;
         const worktree = join(directory, "worktrees", ticket);
         if (!existsSync(worktree)) return;
-        requireWorktree(root, worktree);
-        if (unchanged(worktree, run.revision)) return worktree;
+        try {
+          requireWorktree(root, worktree);
+          if (unchanged(worktree, run.revision)) return worktree;
+        } catch {
+          // A replaced or unregistered checkpoint is not safe to send back to the worker.
+        }
+      }
+
+      function holdRemoteRepair(
+        ticket: string,
+        publication: Publication,
+        feedback: string,
+      ) {
+        if (publication.repairHold) return;
+        publication.repairHold = "checkpoint-not-ready";
+        persistence!.commit(state, ticket, "publication-repair-held", feedback);
       }
 
       function fullWorktree(id: string) {
@@ -6562,6 +6607,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       )
         continue;
       const next = await reconcilePublication(adapter, publication);
+      if (fullyVerified(state.runs[ticket], next)) delete next.repairHold;
       if (isDeepStrictEqual(next, publication)) continue;
       state.publications![ticket] = next;
       storage.commit(
@@ -6618,8 +6664,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       attempt: run.attempt,
       worker: run.thread,
       coordinator: owner,
-      ci: { status: "unavailable" },
-      ...(pr && { review: { pr, coverage: { status: "unavailable" } } }),
+      ci: { available: false, coverage: { status: "unavailable" } },
+      ...(pr && {
+        review: { pr, available: false, coverage: { status: "unavailable" } },
+      }),
     };
   }
 

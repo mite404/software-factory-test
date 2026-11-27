@@ -30,7 +30,11 @@ import {
 import { validReview, type Review } from "./review";
 import { validExecutor, type Executor } from "./executor";
 import { validDeliveryIntent, type DeliveryIntent } from "./delivery";
-import { validPublication, type Publication } from "./remote-monitoring";
+import {
+  ciStatus,
+  validPublication,
+  type Publication,
+} from "./remote-monitoring";
 import { greenMergeCheck, validMergeCheck } from "./github";
 import type { Actor, pipelineSteps } from "./pipeline";
 import type { Check } from "./config";
@@ -1057,6 +1061,7 @@ export const stages = [
     actor: runLifecycle.uncertain.actor,
     status: "blocked",
   },
+  { id: "published", actor: "foreman", status: "unknown" },
   { id: "accepted", actor: "foreman", status: "accepted" },
   { id: "merged", actor: null, status: "accepted" },
 ] as const satisfies readonly {
@@ -1106,9 +1111,10 @@ export function fullyVerified(
       (publication.revision === run.revision &&
         publication.attempt === run.attempt &&
         publication.worker === run.thread &&
-        publication.ci.status === "passed" &&
+        ciStatus(publication.ci) === "passed" &&
         (!publication.review ||
-          (publication.review.coverage.status === "watching" &&
+          (publication.review.available &&
+            publication.review.coverage.status === "watching" &&
             publication.review.finding === null))))
   );
 }
@@ -1171,9 +1177,15 @@ function stageOf(run: Run): StageStep {
  * @returns `actor` null means nobody; `since` is null for runs saved before stages were stamped.
  * `kind` is the run's saved kind and `stopName` the declared stop that holds it, both table keys.
  */
-export function runStage(run: Run | undefined, intake?: Task["intake"]) {
+export function runStage(
+  run: Run | undefined,
+  intake?: Task["intake"],
+  publication?: Publication,
+) {
   const [stage, step] = run
-    ? stageOf(run)
+    ? publication && fullyVerified(run) && !fullyVerified(run, publication)
+      ? (["published", "merge"] satisfies StageStep)
+      : stageOf(run)
     : [intake === "planned" ? ("planned" as const) : ("queued" as const), null];
   const declared = stages.find((entry) => entry.id === stage)!;
   const held = run?.incident ? heldBy(run) : undefined;

@@ -408,8 +408,10 @@ function repairText({ reason, attempt }: NonNullable<FeedTask["repair"]>) {
   return `${REASONS[reason]} Attempt ${attempt} goes back to its builder.`;
 }
 
-function reasonText({ stop, repair }: FeedTask): string {
+function reasonText({ stop, repair, stage }: FeedTask): string {
   if (stop) return REASONS[stop.reason];
+  if (stage === "published")
+    return "Published. Remote verification is not confirmed.";
   return repair ? repairText(repair) : "";
 }
 

@@ -18,6 +18,17 @@ import {
 
 const NOW = Date.parse("2026-11-13T12:00:10Z");
 
+test("published work awaiting remote verification does not show acceptance", () => {
+  const n = FRAMES.findIndex(({ stage }) => stage === "published");
+  const ticket = derive(null, feedAt(n), NOW).tickets.at(-1)!;
+  expect(ticket.status).not.toBe("accepted");
+  expect(ticket.steps.at(-1)).toBe("now");
+  expect(ticket.reason).toBe(
+    "Published. Remote verification is not confirmed.",
+  );
+  expect(ticket.acceptance).toBe("No recorded acceptance proof");
+});
+
 test("automation receipts stay pending until polled and refused requests show their reason", () => {
   const row = {
     name: "audit",
@@ -1111,7 +1122,9 @@ test("the replay draws an empty factory, one running, one stopped and several ti
   expect(marked(20)).toEqual([["running", 1]]);
   expect(marked(21)).toEqual([["parked/repair", 1]]);
   expect(graph(21).waiting).toBe(1);
-  expect(marked(22)).toEqual([["running", 4]]);
+  expect(marked(FRAMES.findIndex((frame) => frame.crowd))).toEqual([
+    ["running", 4],
+  ]);
 });
 
 test("markers print the ticket's own stage and actor, not the state's declared actor", () => {

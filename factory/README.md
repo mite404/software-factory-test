@@ -1029,9 +1029,16 @@ independent CI and PR coverage, and withholds full verification while either is 
 
 Connected owner reconciliation reads remote state rather than trusting event text. An adapter must
 confirm absence before registration and must return only active coverage for the exact target.
-Terminal CI does not need a subscription. Current failures return to the original worker through
-native repair when its worktree and the integration target are still at the failed revision and
-the worker is idle. The repaired revision requires its own local gates and remote proof.
+The CI adapter must return the complete required-check manifest and the latest result per check,
+with a stable ID and ordered attempt. Incomplete, older, or unavailable reads cannot confirm
+verification or erase the last-known result. PR evidence and subscription reads are independent.
+Terminal CI does not need a subscription. After handoff the new owner confirms its own coverage;
+the former owner's coverage is not counted or removed by this capability.
+
+Current failures return to the idle original worker at its intact failed checkpoint. Integration
+may be at that revision or a clean descendant; the existing rebase path reruns local gates.
+A missing, dirty, or otherwise unusable checkpoint holds repair for a later reconcile. The repaired
+revision needs its own remote proof.
 
 The default installer does not supply a live Amp adapter. Disposable Git remotes and controlled
 adapters prove local recovery, not live subscription discovery, registration, or delivery. Do not

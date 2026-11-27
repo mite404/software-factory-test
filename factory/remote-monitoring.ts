@@ -1,11 +1,16 @@
 import type { ThreadID } from "./persistence";
 
-type Coverage =
-  { status: "unavailable" } | { status: "watching"; subscription: string };
-
-type CI =
-  | Coverage
-  | { status: "passed" | "failed"; check: string; subscription?: string };
+type Coverage = {
+  status: "unavailable" | "absent" | "watching";
+  subscription?: string;
+};
+type Check = {
+  name: string;
+  attempt: number;
+  id: string;
+  status: "pending" | "passed" | "failed";
+};
+type CI = { available: boolean; checks?: Check[]; coverage: Coverage };
 
 export type Publication = {
   repository: string;
@@ -15,7 +20,13 @@ export type Publication = {
   worker: ThreadID;
   coordinator: ThreadID;
   ci: CI;
-  review?: { pr: number; coverage: Coverage; finding?: string | null };
+  review?: {
+    pr: number;
+    available: boolean;
+    coverage: Coverage;
+    finding?: string | null;
+  };
+  repairHold?: string;
 };
 
 type Target = { coordinator: ThreadID } & (
@@ -28,11 +39,7 @@ export type RemoteMonitoring = {
   /** Read current exact-commit CI, never an event payload. @throws On unavailable evidence. */
   ci(
     revision: string,
-  ): Promise<
-    { revision: string } & (
-      { status: "pending" } | { status: "passed" | "failed"; check: string }
-    )
-  >;
+  ): Promise<{ revision: string; required: string[]; checks: Check[] }>;
   /** Read current actionable review evidence for the exact head. @throws On unavailable evidence. */
   review?(pr: number): Promise<{ revision: string; finding: string | null }>;
   /** Find matching, active coverage. Null proves absence, not an ambiguous or failed read. */
@@ -77,9 +84,34 @@ export function publicationRequest(value: unknown) {
 
 function validCoverage({ status, subscription }: Record<string, unknown>) {
   return (
-    status === "unavailable" ||
+    ((status === "unavailable" || status === "absent") &&
+      (subscription === undefined || matches(subscription, identifier))) ||
     (status === "watching" && matches(subscription, identifier))
   );
+}
+
+function validChecks(value: unknown): value is Check[] {
+  if (!Array.isArray(value) || !value.length) return false;
+  const rows = value.map(record);
+  return (
+    new Set(rows.map(({ name }) => name)).size === rows.length &&
+    rows.every(
+      ({ name, attempt, id, status }) =>
+        matches(name, identifier) &&
+        positive(attempt) &&
+        matches(id, identifier) &&
+        (status === "pending" || status === "passed" || status === "failed"),
+    )
+  );
+}
+
+/** Only a current complete snapshot can report pending or a terminal result. */
+export function ciStatus(ci: CI) {
+  if (!ci.available || !ci.checks) return "unavailable";
+  if (ci.checks.some(({ status }) => status === "failed")) return "failed";
+  return ci.checks.every(({ status }) => status === "passed")
+    ? "passed"
+    : "pending";
 }
 
 /** Refuse malformed persisted delivery and monitoring records. */
@@ -93,9 +125,10 @@ export function validPublication(value: unknown) {
     coordinator,
     ci,
     review,
+    repairHold,
   } = record(value);
-  const { status, check, subscription } = record(ci);
-  const { pr, coverage, finding } = record(review);
+  const { available, checks, coverage: ciCoverage } = record(ci);
+  const { pr, available: reviewAvailable, coverage, finding } = record(review);
   return (
     matches(repository, slug) &&
     matches(branch, branchName) &&
@@ -103,12 +136,13 @@ export function validPublication(value: unknown) {
     positive(attempt) &&
     matches(worker, /^T-[\w-]+$/) &&
     matches(coordinator, /^T-[\w-]+$/) &&
-    (validCoverage(record(ci)) ||
-      ((status === "passed" || status === "failed") &&
-        matches(check, identifier) &&
-        (subscription === undefined || matches(subscription, identifier)))) &&
+    typeof available === "boolean" &&
+    validCoverage(record(ciCoverage)) &&
+    ((!available && checks === undefined) || validChecks(checks)) &&
+    (repairHold === undefined || matches(repairHold, identifier)) &&
     (review === undefined ||
       (positive(pr) &&
+        typeof reviewAvailable === "boolean" &&
         validCoverage(record(coverage)) &&
         (finding === undefined ||
           finding === null ||
@@ -119,49 +153,71 @@ export function validPublication(value: unknown) {
 async function coverage(
   adapter: RemoteMonitoring,
   target: Target,
+  prior: Coverage,
+  register: boolean,
 ): Promise<Coverage> {
   try {
     let subscription = await adapter.subscription(target);
-    if (subscription === null) {
+    if (subscription === null && register) {
       await adapter.subscribe(target);
       subscription = await adapter.subscription(target);
     }
+    if (subscription === null) return { ...prior, status: "absent" };
     if (matches(subscription, identifier))
       return { status: "watching", subscription };
   } catch {
     // Registration may have succeeded. The next reconciliation reads before writing again.
   }
-  return { status: "unavailable" };
+  return { ...prior, status: "unavailable" };
+}
+
+function currentChecks(
+  required: string[],
+  checks: Check[],
+  prior: Check[] = [],
+) {
+  if (!validChecks(checks) || !Array.isArray(required)) return false;
+  const names = new Set(required);
+  if (
+    names.size !== required.length ||
+    names.size !== checks.length ||
+    !checks.every(({ name }) => names.has(name))
+  )
+    return false;
+  return prior.every((previous) => {
+    const check = checks.find(({ name }) => previous.name === name);
+    return (
+      check &&
+      (check.attempt > previous.attempt ||
+        (check.attempt === previous.attempt &&
+          check.id === previous.id &&
+          (previous.status === "pending" || check.status === previous.status)))
+    );
+  });
 }
 
 async function ciEvidence(
   adapter: RemoteMonitoring,
   publication: Publication,
 ): Promise<CI> {
-  const { coordinator, revision, branch } = publication;
+  const { revision, ci } = publication;
   try {
     const evidence = await adapter.ci(revision);
-    if (evidence.revision !== revision) return { status: "unavailable" };
-    if (evidence.status === "pending")
-      return coverage(adapter, { kind: "ci", coordinator, revision, branch });
     if (
-      (evidence.status === "passed" || evidence.status === "failed") &&
-      matches(evidence.check, identifier)
-    ) {
-      const subscription =
-        "subscription" in publication.ci
-          ? publication.ci.subscription
-          : undefined;
+      evidence.revision === revision &&
+      currentChecks(evidence.required, evidence.checks, ci.checks)
+    )
       return {
-        status: evidence.status,
-        check: evidence.check,
-        ...(subscription && { subscription }),
+        ...ci,
+        available: true,
+        checks: [...evidence.checks].sort((a, b) =>
+          a.name.localeCompare(b.name),
+        ),
       };
-    }
   } catch {
     // Only current, attributable evidence can clear a monitoring gap.
   }
-  return { status: "unavailable" };
+  return { ...ci, available: false };
 }
 
 async function reviewFinding(
@@ -175,11 +231,11 @@ async function reviewFinding(
       result?.revision === revision &&
       (result.finding === null || matches(result.finding, identifier))
     )
-      return { finding: result.finding };
+      return { available: true, finding: result.finding };
   } catch {
     // Read failure neither clears a review nor becomes a finding.
   }
-  return {};
+  return { available: false };
 }
 
 /** Read current remote facts and independently recover missing CI and PR coverage. */
@@ -187,20 +243,35 @@ export async function reconcilePublication(
   adapter: RemoteMonitoring,
   publication: Publication,
 ): Promise<Publication> {
-  const { coordinator, review } = publication;
+  const { coordinator, revision, branch, review } = publication;
   const ci = await ciEvidence(adapter, publication);
+  const needsCoverage =
+    !ci.checks || ci.checks.some(({ status }) => status === "pending");
   return {
     ...publication,
-    ci,
+    ci: {
+      ...ci,
+      coverage: await coverage(
+        adapter,
+        { kind: "ci", coordinator, revision, branch },
+        ci.coverage,
+        needsCoverage,
+      ),
+    },
     ...(review && {
       review: {
-        pr: review.pr,
+        ...review,
         ...(await reviewFinding(adapter, review.pr, publication.revision)),
-        coverage: await coverage(adapter, {
-          kind: "pr-comments",
-          coordinator,
-          pr: review.pr,
-        }),
+        coverage: await coverage(
+          adapter,
+          {
+            kind: "pr-comments",
+            coordinator,
+            pr: review.pr,
+          },
+          review.coverage,
+          true,
+        ),
       },
     }),
   };
