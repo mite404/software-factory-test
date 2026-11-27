@@ -30,6 +30,7 @@ import {
 import { validReview, type Review } from "./review";
 import { validExecutor, type Executor } from "./executor";
 import { validDeliveryIntent, type DeliveryIntent } from "./delivery";
+import { validPublication, type Publication } from "./remote-monitoring";
 import { greenMergeCheck, validMergeCheck } from "./github";
 import type { Actor, pipelineSteps } from "./pipeline";
 import type { Check } from "./config";
@@ -1094,9 +1095,21 @@ function runningStage(run: Extract<Run, { kind: "running" }>): StageStep {
 }
 
 /** Whether a run can satisfy an acceptance dependency. Landing proof alone never qualifies. */
-export function fullyVerified(run: Run | undefined): boolean {
+export function fullyVerified(
+  run: Run | undefined,
+  publication?: Publication,
+): boolean {
   return (
-    run?.kind === "done" && (!run.fullGate || run.fullGate.status === "passed")
+    run?.kind === "done" &&
+    (!run.fullGate || run.fullGate.status === "passed") &&
+    (!publication ||
+      (publication.revision === run.revision &&
+        publication.attempt === run.attempt &&
+        publication.worker === run.thread &&
+        publication.ci.status === "passed" &&
+        (!publication.review ||
+          (publication.review.coverage.status === "watching" &&
+            publication.review.finding === null))))
   );
 }
 
@@ -1271,6 +1284,8 @@ export type State = {
   enabled: boolean;
   owner?: ThreadID;
   runs: Record<string, Run>;
+  /** Last confirmed remote publication per ticket. Its event history retains earlier revisions. */
+  publications?: Record<string, Publication>;
   /** Ticket files the last sync could not read, each with a content-free reason. */
   skippedTickets?: SkippedTicket[];
   foreman?: {
@@ -2692,6 +2707,17 @@ function validObservers(foreman: Record<string, unknown>) {
   );
 }
 
+function validatePublications(value: unknown, runs: Record<string, unknown>) {
+  if (value === undefined) return;
+  if (
+    !Object.entries(record(value)).every(
+      ([id, publication]) =>
+        Object.hasOwn(runs, id) && validPublication(publication),
+    )
+  )
+    throw new Error("Invalid factory publication");
+}
+
 function stateRecord(value: unknown): State {
   const state = record(value);
   if (
@@ -2702,6 +2728,8 @@ function stateRecord(value: unknown): State {
   validateForeman(state.foreman, state.runs);
   validateMonitor(state.monitor);
   validateAutomations(state.automations);
+  const runs = record(state.runs);
+  validatePublications(state.publications, runs);
   if (
     state.skippedTickets !== undefined &&
     (!Array.isArray(state.skippedTickets) ||
@@ -2714,8 +2742,7 @@ function stateRecord(value: unknown): State {
       ))
   )
     throw new Error("Invalid factory skipped tickets");
-  for (const [id, value] of Object.entries(record(state.runs)))
-    validateRun(id, value);
+  for (const [id, value] of Object.entries(runs)) validateRun(id, value);
   return value as State;
 }
 
@@ -2855,6 +2882,19 @@ function saveSkipped(db: Database, skipped: SkippedTicket[]) {
   );
 }
 
+function readPublications(db: Database) {
+  const table = db
+    .query(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'publications'",
+    )
+    .get();
+  if (!table) return {};
+  const row = db
+    .query<{ data: string }, []>("SELECT data FROM publications WHERE id = 1")
+    .get();
+  return row ? { publications: JSON.parse(row.data) as unknown } : {};
+}
+
 function readState(db: Database): State {
   const coordinator = db
     .query<{ enabled: number; owner: ThreadID | null }, []>(
@@ -2895,6 +2935,7 @@ function readState(db: Database): State {
     enabled: coordinator.enabled === 1,
     ...(coordinator.owner === null ? {} : { owner: coordinator.owner }),
     runs,
+    ...readPublications(db),
     ...(skipped ? { skippedTickets: skipped } : {}),
     ...(monitor ? { monitor: JSON.parse(monitor.data) } : {}),
     ...(foreman ? { foreman: JSON.parse(foreman.data) } : {}),
@@ -2968,6 +3009,14 @@ function saveState(db: Database, state: State) {
   }
   if (state.skippedTickets) saveSkipped(db, state.skippedTickets);
   if (state.automations) saveAutomations(db, state.automations);
+  if (state.publications) {
+    db.run(
+      "CREATE TABLE IF NOT EXISTS publications (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)",
+    );
+    db.query(
+      "INSERT OR REPLACE INTO publications (id, data) VALUES (1, ?)",
+    ).run(JSON.stringify(state.publications));
+  }
   if (state.monitor) {
     db.run(
       "CREATE TABLE IF NOT EXISTS monitor (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)",
@@ -3578,7 +3627,10 @@ export function openPersistence(
           const state = readState(db);
           if (
             !task.after.every((dependency) =>
-              fullyVerified(state.runs[dependency]),
+              fullyVerified(
+                state.runs[dependency],
+                state.publications?.[dependency],
+              ),
             )
           )
             throw new Error("Admission requires accepted prerequisites");

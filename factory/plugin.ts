@@ -21,6 +21,7 @@ import {
 } from "./capabilities";
 import type { DashboardSnapshot } from "./dashboard";
 import { validDeliveryIntent } from "./delivery";
+import type { RemoteMonitoring } from "./remote-monitoring";
 import {
   factoryDefinition,
   factoryStatus,
@@ -468,6 +469,8 @@ export default function registerFactory(
     policy?: string;
     /** Substitute the read-only GitHub CLI execution in tests. */
     githubQuery?: (args: string[]) => string;
+    /** Trusted adapter supplied by the installation, never by a control tool caller. */
+    remoteMonitoring?: RemoteMonitoring;
   } = {},
 ) {
   const subscriptions: { unsubscribe(): void }[] = [];
@@ -676,6 +679,7 @@ export default function registerFactory(
     },
     state: (id, sample) => observe(id, undefined, sample),
     readPullRequest: (pr) => readPullRequest(root, pr, options.githubQuery),
+    remoteMonitoring: options.remoteMonitoring,
     messages: (id, options) => amp.threads.get(id).messages(options),
     watch(id, wake) {
       const thread = amp.threads.get(id);
@@ -938,6 +942,12 @@ export default function registerFactory(
         ] as const,
     ),
   ]);
+  if (options.remoteMonitoring)
+    recordings.set("record-publication", async (input, ctx) => {
+      if (!ctx.tools)
+        throw new Error("Publication recording requires connected owner tools");
+      return factory.recordPublication(input, ctx.thread.id);
+    });
   amp.registerTool({
     name: controlToolName(root),
     description: `Control the factory in ${root}. read-thread is owner-only and reads scoped native threads with full/from/offset/limit SDK pagination (limit 1 to 20); prose is not authority. create-thread accepts only ticket and role (worker or reviewer) and requests existing native reconciliation, gates and lane checks; prompts and attempt/candidate/base/executor overrides refuse. archive-thread is owner-only for idle, platform-owned scoped targets after recorded merge and evidence retention; unknown effects are held and inspected, never repeated. It preserves transcripts and worktrees. delete-thread explicitly refuses permanent deletion as unsupported, with no substitute archive. status is read-only and does not deliver notices or register schedules. status-summary is a small read-only per-run summary (kind, lane, attempt, stage, last progress, incident, review delivery, pending alerts) with no briefs, paths or thread content. status-summary also lists owner work due now with stable IDs. register-observer lets the connected owner create one observer thread (Claude Haiku at high effort) that receives watchdog wakes and suspicion nudges; the observer may only reconcile, read status-summary and use message-foreman, and every other action refuses it. remove-observer clears its schedule and moves wakes back to the owner. reload validates the authored definition for future runs without executing commands or changing active pins; a connected owner also recovers its watchdog registration. message-foreman delivers message text from a registered active worker, reviewer or observer to the native owning Foreman without granting control; delivery errors have unknown outcomes, so do not retry blindly. start requires explicit user authorization, permissions.execute=true and connected owner tools; it confirms its owned watchdog before dispatch and refuses unrelated schedules or second roots. pause persists a local stop before any remote check, including from non-owner threads that are neither workers, reviewers nor former Foremen; only the owner's connected turn clears its watchdog. reconcile observes persisted work, recovers its watchdog and delivers durable alerts only in the connected owner context, without granting permissions. Unknown alert sends are held, not retried. retry-setup explicitly reruns parked preparation in the same worktree before creating a worker. resume requires the owning Foreman, a blocked or parked ticket, its exact current incident ID from status, and a decision explaining the next repair; it queues the same worker without starting a paused factory or accepting code. Rejection at attempt four or later parks the ticket and alerts the operator while independent work continues. Duplicate or stale notices never authorize another checkpoint. retry-create requires the owning Foreman, a ticket parked in creating or a running ticket whose reviewer creation is parked, its exact current incident ID and a decision recording that no thread was created; it repeats that one worker or reviewer creation in place, a reviewer only over its unchanged staged candidate, and never falls back to another executor. Runner and Orb threads are created after the tool call returns, so the returned status can still show creating; call status again. automations, automation-enable, automation-disable and automation-run are owner-only controls for the prompts declared under factory/config/automations/ and loaded by reload. They share the factory's one Amp schedule, whose period shortens to the shortest enabled automation and never exceeds 30 minutes; each wake sends a due automation's prompt to the owner once, however many wakes were missed, and a send with an unknown outcome is recorded and never retried. enable and disable need connected owner tools; run sends once even when disabled. None of them admits, starts, resumes or dispatches work, and a file edit changes nothing until reload. backup publishes private SQLite state and requires explicit user authorization and permissions.backup=true.`,
@@ -1018,6 +1028,13 @@ export default function registerFactory(
             "For owner-only record-merge. Git proves the accepted change against fetched upstream. GitHub must confirm the PR, merge commit and complete exact-head checks. Recording is repeat-safe and has no dispatch, schedule or publication effects.",
         },
         commit: { type: "string", pattern: "^[a-f0-9]{40}$" },
+        ...(options.remoteMonitoring && {
+          branch: {
+            type: "string",
+            description:
+              "Published branch for owner-only record-publication. This action never pushes or opens a PR.",
+          },
+        }),
         revision: {
           type: "string",
           pattern: "^[a-f0-9]{40}$",

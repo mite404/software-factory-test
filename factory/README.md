@@ -1016,6 +1016,28 @@ initializing the lock store, or migrating. The plugin separately refreshes dashb
 independently of status calls. Malformed legacy records, corrupt databases, and unsupported schema
 versions fail visibly before dispatch. Initialization does not grant execution permission.
 
+## Remote monitoring capability
+
+Default installations still support local execution only. The definition still refuses application
+publishing, and GitHub Actions still runs without Amp credentials or worker hooks.
+
+With a trusted `RemoteMonitoring` adapter, the owning Foreman can use `record-publication` to
+record a revision already present at the exact branch tip on `origin`. With a PR number, the
+GitHub reader must also confirm that exact head. This action never pushes or opens a PR. It saves
+publication before attempting either subscription. `GET /api/status` reports `publication` with
+independent CI and PR coverage, and withholds full verification while either is unconfirmed.
+
+Connected owner reconciliation reads remote state rather than trusting event text. An adapter must
+confirm absence before registration and must return only active coverage for the exact target.
+Terminal CI does not need a subscription. Current failures return to the original worker through
+native repair when its worktree and the integration target are still at the failed revision and
+the worker is idle. The repaired revision requires its own local gates and remote proof.
+
+The default installer does not supply a live Amp adapter. Disposable Git remotes and controlled
+adapters prove local recovery, not live subscription discovery, registration, or delivery. Do not
+enable rollout before the connected plugin bridge confirms active, paused, and failed subscription
+read-back and exact-check attribution. Subscription registration grants no publishing authority.
+
 ## Back up private coordinator state
 
 Configure an existing private GitHub repository in the project definition with

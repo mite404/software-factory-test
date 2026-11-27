@@ -28,6 +28,7 @@ import {
   type Run,
 } from "./persistence";
 import { pipelineSteps } from "./pipeline";
+import type { Publication } from "./remote-monitoring";
 
 export type DashboardEvent = {
   id: number;
@@ -871,6 +872,30 @@ function projectTask(
   };
 }
 
+function projectPublication(
+  row: ReturnType<typeof projectTask>,
+  run: Run | undefined,
+  publication?: Publication,
+) {
+  if (!publication) return row;
+  const verified = fullyVerified(run, publication);
+  return {
+    ...row,
+    publication: {
+      status: "published",
+      revision: publication.revision,
+      ci: publication.ci.status,
+      review: publication.review?.coverage.status ?? null,
+      fullyVerified: verified,
+    },
+    ...(!verified && {
+      acceptedAt: null,
+      summary: null,
+      evidence: { ...row.evidence, acceptance: null },
+    }),
+  };
+}
+
 async function readObservation(directory: string) {
   try {
     const snapshot = parseSnapshot(
@@ -1104,7 +1129,7 @@ export function startDashboard({
             repository,
           );
           return {
-            ...row,
+            ...projectPublication(row, run, state.publications?.[id]),
             outcome: ticket?.outcome ?? null,
             rejections: rejections.get(id) ?? [],
             stall: projectStall(run, nudges.get(id) ?? 0),
@@ -1115,8 +1140,10 @@ export function startDashboard({
         const counts = {
           planned: tasks.filter((task) => task.stage === "planned").length,
           queued: tasks.filter((task) => task.stage === "queued").length,
-          accepted: tasks.filter((task) =>
-            ["accepted", "merged"].includes(task.stage),
+          accepted: tasks.filter(
+            (task) =>
+              ["accepted", "merged"].includes(task.stage) &&
+              (!("publication" in task) || task.publication.fullyVerified),
           ).length,
         };
         return Response.json(

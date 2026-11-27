@@ -56,6 +56,12 @@ import {
 import type { Executor } from "./executor";
 import type { DeliveryIntent } from "./delivery";
 import { greenMergeCheck, type readPullRequest } from "./github";
+import {
+  publicationRequest,
+  reconcilePublication,
+  type Publication,
+  type RemoteMonitoring,
+} from "./remote-monitoring";
 import { parseWorkerReport, workerReportExamples } from "./worker-report";
 import {
   deliverAlerts,
@@ -221,6 +227,8 @@ export type Bookkeeping = {
 export type NativeHost = {
   /** Read the merged PR and checks attributed to its exact head. @throws On unavailable evidence. */
   readPullRequest?(pr: number): ReturnType<typeof readPullRequest>;
+  /** Trusted, explicitly installed remote observation capability. Omission preserves local-only execution. */
+  remoteMonitoring?: RemoteMonitoring;
   /** Require supported platform identity before governed execution. @throws On unknown or unrestricted ownership. */
   requireExecution?(owner: ThreadID | undefined): Promise<void>;
   /** Create a worker; omitted effort preserves Amp's model default. */
@@ -1629,8 +1637,18 @@ function fullGateEvidenceOutcome(
 
 function canRecordMerge(
   run: Run | undefined,
+  state: State,
+  ticket: string,
 ): run is Extract<Run, { kind: "done" }> {
-  return admitsRun(run, "record-merge") && fullyVerified(run);
+  return (
+    admitsRun(run, "record-merge") &&
+    fullyVerified(run, publicationForTicket(state, ticket))
+  );
+}
+
+function publicationForTicket(state: State, ticket: string) {
+  const rows = state.publications;
+  return rows && Object.hasOwn(rows, ticket) ? rows[ticket] : undefined;
 }
 
 function shellArgument(value: string) {
@@ -2358,6 +2376,50 @@ const defaultObserver: { model: `${string}/${string}`; effort: "high" } = {
 function runAttempt(run: Run) {
   const checkpoint = runCheckpoint(run)!;
   return "attempt" in checkpoint ? (checkpoint.attempt ?? null) : null;
+}
+
+function publicationMatches(
+  publication: Publication,
+  run: Run | undefined,
+  coordinator: ThreadID | undefined,
+  repository: string | undefined,
+): run is LandedRun {
+  return (
+    run?.kind === "done" &&
+    !run.merge &&
+    run.revision === publication.revision &&
+    run.attempt === publication.attempt &&
+    run.thread === publication.worker &&
+    publication.coordinator === coordinator &&
+    publication.repository === repository
+  );
+}
+
+function publicationFeedback(publication: Publication) {
+  const { ci, review } = publication;
+  return [
+    ci.status === "failed" ? `CI check ${ci.check} failed` : null,
+    review?.finding
+      ? `PR #${review.pr} review ${review.finding} requested changes`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+function requirePublicationIdentity(
+  prior: Publication | undefined,
+  next: Publication,
+) {
+  if (
+    prior &&
+    (prior.branch !== next.branch ||
+      prior.repository !== next.repository ||
+      prior.coordinator !== next.coordinator ||
+      prior.worker !== next.worker ||
+      (prior.review && prior.review.pr !== next.review?.pr))
+  )
+    throw new Error("Conflicting publication identity");
 }
 
 function runSummary(ticket: string, run: Run) {
@@ -3801,6 +3863,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           recordFullGate(ticket, run.fullGate);
         }
       }
+      await observePublications();
       if (!state.enabled || !config.execute || !state.owner) return state;
       const wake = () => {
         void tick("reconcile").catch((error) =>
@@ -5234,7 +5297,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           task.intake !== "planned" &&
           !fullGateBarrier() &&
           !state.runs[task.id] &&
-          task.after.every((id) => fullyVerified(state.runs[id])) &&
+          task.after.every((id) =>
+            fullyVerified(state.runs[id], state.publications?.[id]),
+          ) &&
           (!task.lane || !!config.lightWorker) &&
           !laneHeld(
             state.runs,
@@ -5367,9 +5432,87 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       await settleWork();
       return state;
 
+      async function observePublications() {
+        if (
+          action === "reconcile" &&
+          owner &&
+          owner === state.owner &&
+          currentTools(tools)
+        )
+          await reconcilePublications(persistence!, owner);
+      }
+
       async function settleWork() {
         if (await settleFullGate()) return;
+        if (
+          action === "reconcile" &&
+          owner === state.owner &&
+          currentTools(tools) &&
+          host.remoteMonitoring &&
+          (await routeRemoteFailure())
+        )
+          return;
         if (!(await settleRuns())) await dispatchNext();
+      }
+
+      async function routeRemoteFailure() {
+        for (const task of queue) {
+          const run = state.runs[task.id];
+          const publication = state.publications?.[task.id];
+          if (
+            !publication ||
+            !publicationMatches(
+              publication,
+              run,
+              owner,
+              host.remoteMonitoring?.repository,
+            )
+          )
+            continue;
+          const feedback = publicationFeedback(publication);
+          if (!feedback) continue;
+          const worktree = await remoteRepairWorktree(task.id, run);
+          if (!worktree) continue;
+          const repair = {
+            kind: "running" as const,
+            thread: run.thread,
+            base: run.revision,
+            worktree,
+            attempt: publication.attempt,
+            delivery: "sent" as const,
+            workerModel: run.workerModel,
+            requirements: run.requirements,
+            definition: run.definition,
+            executor: run.executor,
+            ...laneField(run),
+          };
+          const diagnostic = `${publication.repository} at ${run.revision}: ${feedback}. Repair this revision and submit a new candidate.`;
+          state.runs[task.id] = repair;
+          await reject(
+            task,
+            repair,
+            diagnostic,
+            publication.ci.status === "failed" ? "gate" : "review",
+            diagnostic,
+            true,
+          );
+          return true;
+        }
+        return false;
+      }
+
+      async function remoteRepairWorktree(ticket: string, run: LandedRun) {
+        if (
+          !fullyVerified(run) ||
+          laneHeld(state.runs, runLane(run), "resume", twoLanes, ticket) ||
+          !unchanged(root, run.revision) ||
+          (await observe(run.thread)) !== "idle"
+        )
+          return;
+        const worktree = join(directory, "worktrees", ticket);
+        if (!existsSync(worktree)) return;
+        requireWorktree(root, worktree);
+        if (unchanged(worktree, run.revision)) return worktree;
       }
 
       function fullWorktree(id: string) {
@@ -6397,6 +6540,136 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     return result;
   }
 
+  async function reconcilePublications(
+    storage: ReturnType<typeof openPersistence>,
+    owner: ThreadID,
+    only?: string,
+  ) {
+    const adapter = host.remoteMonitoring;
+    if (!adapter) return;
+    const state = storage.state;
+    for (const [ticket, publication] of Object.entries(
+      state.publications ?? {},
+    )) {
+      if (only && ticket !== only) continue;
+      if (
+        !publicationMatches(
+          publication,
+          state.runs[ticket],
+          owner,
+          adapter.repository,
+        )
+      )
+        continue;
+      const next = await reconcilePublication(adapter, publication);
+      if (isDeepStrictEqual(next, publication)) continue;
+      state.publications![ticket] = next;
+      storage.commit(
+        state,
+        ticket,
+        "publication-monitoring",
+        JSON.stringify(next),
+      );
+    }
+  }
+
+  function confirmPublishedTip({ branch, revision, review }: Publication) {
+    const ref = `refs/heads/${branch}`;
+    git(root, "check-ref-format", ref);
+    const tip = execFileSync(
+      "git",
+      ["-C", root, "ls-remote", "--exit-code", "--heads", "origin", ref],
+      {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      },
+    ).trim();
+    if (tip !== `${revision}\t${ref}`)
+      throw new Error("Remote branch does not identify the exact revision");
+    if (review && host.readPullRequest?.(review.pr).head !== revision)
+      throw new Error("Pull request does not identify the exact revision");
+  }
+
+  function publicationFor(
+    state: State,
+    request: ReturnType<typeof publicationRequest>,
+    owner: ThreadID,
+  ): Publication {
+    const { ticket, branch, revision, pr } = request;
+    const adapter = host.remoteMonitoring;
+    if (!adapter) throw new Error("Remote monitoring capability unavailable");
+    const run = Object.hasOwn(state.runs, ticket)
+      ? state.runs[ticket]
+      : undefined;
+    if (
+      run?.kind !== "done" ||
+      run.revision !== revision ||
+      !run.attempt ||
+      run.merge
+    )
+      throw new Error(
+        "Publication requires the exact locally landed revision and attempt",
+      );
+    return {
+      repository: adapter.repository,
+      branch,
+      revision,
+      attempt: run.attempt,
+      worker: run.thread,
+      coordinator: owner,
+      ci: { status: "unavailable" },
+      ...(pr && { review: { pr, coverage: { status: "unavailable" } } }),
+    };
+  }
+
+  function savePublication(
+    storage: ReturnType<typeof openPersistence>,
+    ticket: string,
+    next: Publication,
+  ) {
+    const state = storage.state;
+    const prior = publicationForTicket(state, ticket);
+    requirePublicationIdentity(prior, next);
+    const sameRevision =
+      prior?.revision === next.revision && prior.attempt === next.attempt;
+    if (sameRevision && prior.review?.pr === next.review?.pr) return;
+    confirmPublishedTip(next);
+    if (sameRevision) next.ci = prior.ci;
+    state.publications = { ...state.publications, [ticket]: next };
+    storage.commit(
+      state,
+      ticket,
+      "publication-confirmed",
+      JSON.stringify(next),
+    );
+  }
+
+  /** Record an already-published exact revision before attempting monitoring. Never pushes.
+   * @throws On an ineligible caller, missing capability, conflicting identity or unconfirmed ref.
+   */
+  function recordPublication(
+    request: unknown,
+    owner: ThreadID,
+  ): Promise<State> {
+    const result = pending
+      .catch(() => {})
+      .then(() =>
+        saveRecord("record-publication", owner, async (storage) => {
+          const input = publicationRequest(request);
+          savePublication(
+            storage,
+            input.ticket,
+            publicationFor(storage.state, input, owner),
+          );
+          await reconcilePublications(storage, owner, input.ticket);
+          return storage.state;
+        }),
+      );
+    pending = result;
+    return result;
+  }
+
   /** Record an owner's verified merge without lifecycle or watchdog effects. @throws On invalid evidence, conflicts, or failed I/O. */
   function recordMerge(request: unknown, owner?: ThreadID): Promise<State> {
     const result = pending
@@ -6410,7 +6683,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const run = Object.hasOwn(state.runs, ticket)
             ? state.runs[ticket]
             : undefined;
-          if (!canRecordMerge(run))
+          if (!canRecordMerge(run, state, ticket))
             throw new Error(
               "Merge recording requires a done ticket with full verification",
             );
@@ -6719,6 +6992,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     discovery,
     nativeHook,
     automation,
+    recordPublication,
     recordMerge,
     recordLanding,
     recordLesson,

@@ -715,6 +715,216 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
 });
 
+test("a confirmed push survives an ambiguous monitoring registration and restart", async () => {
+  const f = await preparationFixture(() => "");
+  const remote = join(f.root, ".git", "disposable.git");
+  f.git("init", "--bare", "-q", remote);
+  f.git("remote", "add", "origin", remote);
+  f.git("push", "origin", "HEAD:refs/heads/release");
+  const revision = f.git("rev-parse", "HEAD");
+  const owner = "T-owner";
+  const worker = "T-prepared";
+  const request = { ticket: "A", branch: "release", revision };
+  let registrationCalls = 0;
+  const subscriptions = new Map<string, string>();
+  const adapter: NonNullable<NativeHost["remoteMonitoring"]> = {
+    repository: "fixture/disposable",
+    async ci() {
+      return { revision, status: "pending" };
+    },
+    async subscription(target) {
+      return subscriptions.get(target.kind) ?? null;
+    },
+    async subscribe(target) {
+      registrationCalls++;
+      subscriptions.set(target.kind, "fixture-subscription");
+      throw new Error("Connection lost after creating subscription");
+    },
+  };
+  f.host.remoteMonitoring = adapter;
+  const engine = f.factory();
+  const storage = openPersistence(engine.directory, []);
+  storage.commit(
+    {
+      enabled: false,
+      owner,
+      runs: {
+        A: { kind: "done", revision, attempt: 1, insight: "", thread: worker },
+      },
+    },
+    "factory",
+    "fixture",
+    "Local gate accepted the candidate",
+  );
+  storage.close();
+
+  await engine.recordPublication(request, owner);
+  expect(factoryStatus(engine.directory).publications?.A).toMatchObject({
+    revision,
+    worker,
+    coordinator: owner,
+    ci: { status: "unavailable" },
+  });
+  await rejects(engine.recordPublication(request, worker), /cannot control/i);
+  const dashboard = startDashboard({ root: f.root, port: 0 });
+  try {
+    const response = await fetch(
+      `http://localhost:${dashboard.port}/api/status`,
+    );
+    expect(await response.json()).toMatchObject({
+      counts: { accepted: 0 },
+      tasks: [
+        {
+          publication: {
+            status: "published",
+            ci: "unavailable",
+            fullyVerified: false,
+          },
+          evidence: { acceptance: null },
+        },
+      ],
+    });
+  } finally {
+    await dashboard.stop();
+  }
+  await f.factory().tick("reconcile", owner);
+  await f.factory().tick("reconcile", owner);
+  expect(factoryStatus(engine.directory).publications?.A?.ci).toEqual({
+    status: "watching",
+    subscription: "fixture-subscription",
+  });
+  expect(registrationCalls).toBe(1);
+  subscriptions.clear();
+  adapter.ci = async () => ({ revision, status: "passed", check: "quality-2" });
+  await f.factory().tick("reconcile", owner);
+  await f.factory().tick("reconcile", owner);
+  expect(factoryStatus(engine.directory).publications?.A?.ci).toMatchObject({
+    status: "passed",
+    check: "quality-2",
+  });
+  expect(registrationCalls).toBe(1);
+  expect(f.counts()).toEqual({ creates: 0, sends: 0 });
+  expect(f.git("ls-remote", "origin", "refs/heads/release")).toBe(
+    `${revision}\trefs/heads/release`,
+  );
+});
+
+test("current remote findings return to the original worker and a repair needs fresh CI", async () => {
+  const f = await preparationFixture(() => "");
+  const delivered: string[] = [];
+  const send = f.host.send.bind(f.host);
+  f.host.send = async (thread, message, ...args) => {
+    if (thread === "T-prepared") delivered.push(message);
+    await send(thread, message, ...args);
+  };
+  const engine = f.factory();
+  await engine.tick("start");
+  const workerGit = (...args: string[]) =>
+    execFileSync("git", ["-C", f.worktree, ...args], {
+      encoding: "utf8",
+    }).trim();
+  const report = async (attempt: number, content: string) => {
+    await mkdir(join(f.worktree, "src"), { recursive: true });
+    await writeFile(join(f.worktree, "src/value"), content);
+    workerGit("add", "src/value");
+    workerGit("commit", "-qm", content);
+    const revision = workerGit("rev-parse", "HEAD");
+    await Bun.write(
+      join(engine.directory, "A.report.json"),
+      JSON.stringify({
+        kind: "candidate",
+        attempt,
+        revision,
+        insight: content,
+      }),
+    );
+    return revision;
+  };
+  f.host.state = async () => "idle";
+  const revision = await report(1, "initial");
+  expect((await engine.tick("reconcile")).runs.A).toMatchObject({
+    kind: "done",
+    revision,
+  });
+  const remote = join(f.root, ".git", "disposable.git");
+  f.git("init", "--bare", "-q", remote);
+  f.git("remote", "add", "origin", remote);
+  f.git("push", "origin", "HEAD:refs/heads/release");
+  f.host.readPullRequest = () => ({
+    head: f.git("rev-parse", "HEAD"),
+    merge: null,
+    state: "OPEN",
+    checks: [],
+  });
+  let reviewHead = revision;
+  const subscribed = new Map<string, string>();
+  f.host.remoteMonitoring = {
+    repository: "fixture/disposable",
+    async ci() {
+      return { revision, status: "passed", check: "quality-1" };
+    },
+    async review() {
+      return {
+        revision: reviewHead,
+        finding: reviewHead === revision ? "review-123" : null,
+      };
+    },
+    async subscription({ kind }) {
+      return subscribed.get(kind) ?? null;
+    },
+    async subscribe({ kind }) {
+      subscribed.set(kind, `${kind}-123`);
+    },
+  };
+  const request = { ticket: "A", branch: "release", pr: 7 };
+  const first = await engine.recordPublication(
+    { ...request, revision },
+    "T-owner",
+  );
+  expect(first.publications?.A).toMatchObject({
+    ci: { status: "passed" },
+    review: { coverage: { status: "watching" }, finding: "review-123" },
+  });
+  const repair = await f.factory().tick("reconcile");
+  expect(repair.runs.A).toMatchObject({
+    kind: "running",
+    attempt: 2,
+    thread: "T-prepared",
+  });
+  expect(delivered.at(-1)).toContain(
+    "PR #7 review review-123 requested changes",
+  );
+  await f.factory().tick("reconcile");
+  expect(f.counts()).toEqual({ creates: 1, sends: 2 });
+  const repaired = await report(2, "repair");
+  expect((await f.factory().tick("reconcile")).runs.A).toMatchObject({
+    kind: "done",
+    revision: repaired,
+    attempt: 2,
+  });
+  f.git("push", "origin", "HEAD:refs/heads/release");
+  const next = await engine.recordPublication(
+    { ...request, revision: repaired },
+    "T-owner",
+  );
+  expect(next.publications?.A).toMatchObject({
+    revision: repaired,
+    ci: { status: "unavailable" },
+  });
+  reviewHead = repaired;
+  f.host.remoteMonitoring.ci = async () => ({
+    revision: repaired,
+    status: "pending",
+  });
+  expect((await f.factory().tick("reconcile")).publications?.A).toMatchObject({
+    revision: repaired,
+    ci: { status: "watching" },
+    review: { finding: null },
+  });
+  expect([...subscribed.keys()].sort()).toEqual(["ci", "pr-comments"]);
+  expect(f.counts()).toEqual({ creates: 1, sends: 2 });
+});
+
 test("a rejected worker wake does not recreate missing backed-up state", async () => {
   const f = await preparationFixture(() => "true; ");
   const engine = f.factory();
