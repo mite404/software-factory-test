@@ -35,7 +35,7 @@ import { parseThreadUsage, usagePeriod, type UsageObservation } from "./usage";
 const roots: string[] = [];
 const queue = [{ id: "A", brief: "Repair value", after: [] }];
 
-test("usage membership follows durable observer transitions across a clock reversal", async () => {
+test("usage membership excludes reversed observer and handoff windows", async () => {
   const directory = await mkdtemp(join(tmpdir(), "factory-usage-clock-"));
   roots.push(directory);
   const dates = [
@@ -47,10 +47,19 @@ test("usage membership follows durable observer transitions across a clock rever
   const storage = openPersistence(directory, [], () => Date.parse(at));
   const state: State = {
     enabled: false,
+    owner: "T-incoming",
     runs: {},
     foreman: {
       notes: [],
-      handoffs: [],
+      handoffs: [
+        {
+          from: "T-outgoing",
+          to: "T-incoming",
+          at: Date.parse(dates[0]),
+          decision: "fixture",
+          clear: "cleared",
+        },
+      ],
       retiredObservers: ["T-valid", "T-reversed"],
     },
   };
@@ -59,8 +68,15 @@ test("usage membership follows durable observer transitions across a clock rever
     at = dates[1];
     storage.commit(state, "factory", "observer-removed", "T-valid");
     storage.commit(state, "factory", "observer-registered", "T-reversed");
+    storage.commit(state, "factory", "started", "T-outgoing");
     at = dates[0];
     storage.commit(state, "factory", "observer-removed", "T-reversed");
+    storage.commit(
+      state,
+      "factory",
+      "foreman-handoff",
+      JSON.stringify({ from: "T-outgoing", to: "T-incoming" }),
+    );
   } finally {
     storage.close();
   }
@@ -69,7 +85,11 @@ test("usage membership follows durable observer transitions across a clock rever
     usagePeriod(dates[0], dates[2]),
     [],
   );
-  expect(report.unknownMembership).toEqual(["T-reversed"]);
+  expect(report.unknownMembership).toEqual([
+    "T-incoming",
+    "T-outgoing",
+    "T-reversed",
+  ]);
   expect(
     report.threads.map(({ thread, segments }) => [
       thread,
@@ -201,6 +221,15 @@ test("usage reports count observed thread deltas once and keep missing coverage 
   ];
 
   const before = await readFile(join(directory, "state.sqlite"));
+  const offsetReport = readUsageReport(directory, usagePeriod(start, end), [
+    sample("T-worker", "2026-10-03T02:00:00.000+02:00", 8),
+    sample("T-worker", "2026-09-30T19:00:00.000-05:00", 5),
+    sample("T-worker", end, 90),
+    sample("T-worker", "2026-10-02T23:00:00.000-02:00", 99),
+    sample("T-child", "2026-10-02T01:00:00.000+01:00", 30),
+    sample("T-child", inside, 3),
+    sample("T-child", "2026-10-02T12:00:00.000+99:00", 60),
+  ]);
   const read = (from: string, to: string) =>
     readUsageReport(directory, usagePeriod(from, to), observations);
   const report = read(start, end);
@@ -276,6 +305,25 @@ test("usage reports count observed thread deltas once and keep missing coverage 
   };
   accepted.commit(state, "A", "accepted", revision);
   accepted.close();
+  expect({
+    offsetThreads: offsetReport.threads
+      .filter(({ thread }) => thread === "T-worker" || thread === "T-child")
+      .map(({ thread, ampUsd, segments }) => {
+        const last = segments[0]?.lastObserved;
+        const usage =
+          last?.result.kind === "observed" ? last.result.usage.usage : null;
+        return [thread, ampUsd, last?.at, usage];
+      }),
+    followingDeliveries: read(end, later).acceptedDeliveries.map(
+      ({ ticket }) => ticket,
+    ),
+  }).toEqual({
+    offsetThreads: [
+      ["T-child", null, inside, 30],
+      ["T-worker", 3, end, 8],
+    ],
+    followingDeliveries: [],
+  });
   expect(read(start, end).acceptedDeliveries).toEqual([
     {
       ticket: "A",

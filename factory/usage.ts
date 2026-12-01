@@ -331,9 +331,18 @@ function membershipIntervals(
     const stamp = Date.parse(event.at);
     if (!Number.isFinite(stamp)) continue;
     const at = new Date(stamp).toISOString();
+    let reversedLeave = false;
     for (const { thread, joins } of membershipChanges(event, cohort)) {
+      // A handoff replays its leave before its join. A reversed leave cannot date either side.
+      if (reversedLeave) {
+        uncertain.add(thread);
+        continue;
+      }
       const windows = intervals.get(thread) ?? [];
-      if (applyMembership(windows, at, joins)) uncertain.add(thread);
+      if (applyMembership(windows, at, joins)) {
+        uncertain.add(thread);
+        reversedLeave = !joins;
+      }
       if (windows.length) intervals.set(thread, windows);
     }
   }
@@ -386,7 +395,7 @@ function deliveryUsage(
   const end = Date.parse(period.end);
   return Object.entries(state.runs).flatMap(([ticket, run]) => {
     if (run.kind !== "done" || run.acceptedAt === undefined) return [];
-    if (run.acceptedAt < start || run.acceptedAt > end) return [];
+    if (run.acceptedAt <= start || run.acceptedAt > end) return [];
     const rows = threads.filter(
       ({ attribution }) =>
         attribution.kind === "ticket" && attribution.ticket === ticket,
@@ -420,9 +429,28 @@ function deliveryUsage(
   });
 }
 
+function observationInstant(value: string) {
+  const match =
+    /^(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,3}))?(Z|[+-]\d\d:\d\d)$/.exec(
+      value,
+    );
+  if (!match) return null;
+  const stamp = Date.parse(value);
+  if (!Number.isFinite(stamp)) return null;
+  const utc = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z`;
+  if (new Date(utc).toJSON() !== utc) return null;
+  const instant = new Date(stamp).toISOString();
+  return instant.length === utc.length ? instant : null;
+}
+
 function observationsByThread(observations: UsageObservation[], end: string) {
   const grouped = new Map<ThreadID, UsageObservation[]>();
-  const ordered = observations.toSorted((a, b) => a.at.localeCompare(b.at));
+  const ordered = observations
+    .flatMap((row) => {
+      const at = observationInstant(row.at);
+      return at === null ? [] : [{ ...row, at }];
+    })
+    .sort((a, b) => a.at.localeCompare(b.at));
   for (const row of ordered) {
     if (row.at > end) break;
     const rows = grouped.get(row.thread) ?? [];
