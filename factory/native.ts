@@ -14,6 +14,8 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import {
@@ -56,7 +58,7 @@ import {
   withinDiscoveryScope,
 } from "./discovery";
 import type { Executor } from "./executor";
-import { cleanVerifier, stageVerifier } from "./verifier";
+import { launchVerifier, verifierPhaseScript } from "./verifier";
 import type { DeliveryIntent } from "./delivery";
 import { greenMergeCheck, type readPullRequest } from "./github";
 import {
@@ -1634,6 +1636,8 @@ type Verify = (
   log?: string,
 ) => Promise<CommandResult>;
 
+const verifierPhaseTimeoutMs = 30_000;
+
 function verifierDirectory(directory: string) {
   return join(directory, "isolated-verifier");
 }
@@ -1662,15 +1666,15 @@ async function waitForVerifier(pid: number | undefined) {
   }
 }
 
-async function recoverVerifier(directory: string) {
-  const session = verifierDirectory(directory);
-  if (!existsSync(session)) return;
+async function stopVerifier(session: string) {
   const marker = join(session, "supervisor");
-  if (existsSync(marker)) {
-    const [savedPid, start] = readFileSync(marker, "utf8").split(" ");
-    const pid = Number(savedPid);
-    if (!Number.isSafeInteger(pid) || pid <= 1 || !start)
-      throw new Error("Invalid isolated verifier process identity");
+  if (!existsSync(marker)) return;
+  const [savedPid, start] = readFileSync(marker, "utf8").split(" ");
+  const pid = Number(savedPid);
+  if (!validVerifierPid(pid) || !start)
+    throw new Error("Invalid isolated verifier process identity");
+  const boot = processStart(process.pid)?.split(":")[0];
+  if (!boot || boot === start.split(":")[0]) {
     if (processStart(pid) === start) {
       try {
         process.kill(-pid, "SIGKILL");
@@ -1680,102 +1684,207 @@ async function recoverVerifier(directory: string) {
     }
     await waitForVerifier(pid);
   }
-  cleanVerifier(session);
+  rmSync(marker);
 }
 
 function recordVerifierSupervisor(session: string, pid: number) {
   const start = processStart(pid);
   if (!start)
     throw new Error("Cannot persist isolated verifier process identity");
-  writeFileSync(join(session, "supervisor"), `${pid} ${start}`);
+  const marker = join(session, "supervisor");
+  writeFileSync(`${marker}.tmp`, `${pid} ${start}`);
+  renameSync(`${marker}.tmp`, marker);
 }
 
-function verifierLaunchFailed(result: CommandResult, started: boolean) {
-  return !started && !result.timedOut;
+async function verifierPhase(
+  session: string,
+  phase: "stage" | "integrity" | "cleanup",
+  args: string[],
+  track = true,
+) {
+  const result = await verify(
+    track ? session : join(session, ".."),
+    "",
+    verifierPhaseTimeoutMs,
+    track ? (pid) => recordVerifierSupervisor(session, pid) : undefined,
+    undefined,
+    [
+      "/bin/bash",
+      "-c",
+      verifierPhaseScript,
+      "factory-verifier",
+      phase,
+      session,
+      ...args,
+    ],
+  );
+  if (track) await stopVerifier(session);
+  if (
+    result.error ||
+    (result.status !== 0 && !(phase === "integrity" && result.status === 2))
+  )
+    throw new Error(
+      `Isolated verifier ${phase}: ${gateLog(result) || `exit ${result.status}`}`,
+    );
+  return result.status === 0;
 }
 
-async function withVerifier<T>(
+async function recoverVerifier(directory: string) {
+  const session = verifierDirectory(directory);
+  if (!existsSync(session)) return;
+  await stopVerifier(session);
+  // Discard only after liveness is settled. A failed removal cannot occupy the active slot.
+  const retired = `${session}-retired-${randomUUID()}`;
+  try {
+    renameSync(session, retired);
+    await verifierPhase(retired, "cleanup", ["session"], false);
+  } catch (error) {
+    return `Isolated verifier cleanup failed at ${existsSync(retired) ? retired : session}: ${String(error)}`;
+  }
+}
+
+function validVerifierPid(pid: number) {
+  return Number.isSafeInteger(pid) && pid > 1;
+}
+
+async function settleVerifierCommand(
+  session: string,
+  revision: string,
+  result: CommandResult,
+  cleanupFailed: (detail: string) => void,
+): Promise<CommandResult> {
+  await stopVerifier(session);
+  if (!existsSync(join(session, "container.pid"))) {
+    return {
+      ...result,
+      status: null,
+      unavailable: true,
+      error: new Error(
+        `OCI launcher did not start the candidate${result.error ? `: ${result.error.message}` : ""}`,
+      ),
+    };
+  }
+  try {
+    await verifierPhase(session, "cleanup", ["oci"]);
+  } catch (error) {
+    cleanupFailed(String(error));
+    throw error;
+  }
+  return (await verifierPhase(session, "integrity", [revision]))
+    ? result
+    : {
+        ...result,
+        changed: true,
+        stderr: `${result.stderr}\nIsolated checkout changed from pinned candidate ${revision}\n`,
+      };
+}
+
+async function withVerifier<T extends CommandResult>(
   directory: string,
   worktree: string,
   revision: string,
   run: (command: Verify) => Promise<T>,
+  cleanupFailed: (detail: string) => void,
 ) {
   const rootfs = process.env.FACTORY_VERIFIER_ROOTFS;
   if (rootfs === undefined) return run(verify);
   const session = verifierDirectory(directory);
-  mkdirSync(session, { mode: 0o700 });
   try {
-    let isolated: ReturnType<typeof stageVerifier> | undefined;
+    mkdirSync(session, { mode: 0o700 });
+  } catch (error) {
+    return run(async () => ({
+      status: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      unavailable: true,
+      error: new Error(
+        `Isolated verifier session unavailable: ${String(error)}`,
+      ),
+    }));
+  }
+  let result: T;
+  let cleanup: string | undefined;
+  try {
+    const cache = process.env.FACTORY_VERIFIER_CACHE;
+    let staged = false;
     let changed = false;
     let unavailable = false;
-    return await run(async (_worktree, cmd, timeout, onSpawn, log) => {
+    result = await run(async (_worktree, cmd, timeout, onSpawn, log) => {
+      let commandResult: CommandResult | undefined;
       const refused = (error: unknown): CommandResult => ({
-        status: null,
         stdout: "",
         stderr: "",
         timedOut: false,
+        ...commandResult,
+        status: null,
         changed,
         unavailable: !changed,
-        error: new Error(`Isolated verifier: ${String(error)}`),
+        error: new Error(
+          `Isolated verifier: ${String(error)}${commandResult?.error ? `\n${commandResult.error.message}` : ""}`,
+        ),
       });
       try {
         if (unavailable)
           return refused(
             "previous isolated command could not launch or settle",
           );
-        isolated ??= stageVerifier(
-          session,
-          worktree,
-          revision,
-          rootfs,
-          process.env.FACTORY_VERIFIER_CACHE,
-        );
-        if (changed || !isolated.intact()) {
+        if (!staged) {
+          await verifierPhase(session, "stage", [
+            worktree,
+            revision,
+            rootfs,
+            ...(cache === undefined ? [] : [cache]),
+          ]);
+          staged = true;
+        }
+        if (
+          changed ||
+          !(await verifierPhase(session, "integrity", [revision]))
+        ) {
           changed = true;
           return refused("checkout no longer matches the pinned candidate");
         }
-        let supervisor: number | undefined;
         const result = await verify(
           session,
           cmd,
           timeout,
           (pid, timeoutMs) => {
             recordVerifierSupervisor(session, pid);
-            supervisor = pid;
             onSpawn?.(pid, timeoutMs);
           },
           log,
-          isolated.launch(cmd),
+          launchVerifier(session, rootfs, cache, cmd),
         );
-        await waitForVerifier(supervisor);
-        cleanVerifier(session, false);
-        if (verifierLaunchFailed(result, isolated.started())) {
-          unavailable = true;
-          return {
-            ...result,
-            status: null,
-            unavailable,
-            error:
-              result.error ??
-              new Error("OCI launcher did not start the candidate"),
-          };
-        }
-        changed = !isolated.intact();
-        return changed
-          ? {
-              ...result,
-              changed,
-              stderr: `${result.stderr}\nIsolated checkout changed from pinned candidate ${revision}\n`,
-            }
-          : result;
+        commandResult = result;
+        const settled = await settleVerifierCommand(
+          session,
+          revision,
+          result,
+          cleanupFailed,
+        );
+        changed = settled.changed === true;
+        unavailable = settled.unavailable === true;
+        return settled;
       } catch (error) {
         unavailable = true;
         return refused(error);
       }
     });
   } finally {
-    await recoverVerifier(directory);
+    cleanup = await recoverVerifier(directory);
+    if (cleanup) cleanupFailed(cleanup);
   }
+  return cleanup
+    ? {
+        ...result,
+        status: null,
+        unavailable: true,
+        error: new Error(
+          `${result.error ? `${result.error.message}\n` : ""}${cleanup}`,
+        ),
+      }
+    : result;
 }
 type CheckRun = CheckStatus & {
   command: string;
@@ -1800,6 +1909,7 @@ function fullGateEvidenceOutcome(
   result: GateResult,
 ) {
   if (status === "passed") return "gate-passed";
+  if (result.unavailable) return "gate-not-run";
   return status === "stale" || result.changed || result.status === 0
     ? "post-gate-changed"
     : "gate-failed";
@@ -1919,6 +2029,7 @@ async function runChecks(
   const failed = runs.filter((run) => run.required && run.status !== "pass");
   return {
     ...(changed ? { changed } : {}),
+    unavailable,
     status: unavailable
       ? null
       : !failed.length
@@ -1991,7 +2102,9 @@ function gateExcerpt(result: GateResult) {
   const tails = checkTails(result.checks);
   return {
     stdout: tails.map((tail) => tail.stdout).join(""),
-    stderr: tails.map((tail) => tail.stderr).join(""),
+    stderr: result.error
+      ? gateOutput(result).stderr
+      : tails.map((tail) => tail.stderr).join(""),
     omitted: tails.some((tail) => tail.omitted),
   };
 }
@@ -2074,6 +2187,7 @@ function gateLog(result: CommandResult) {
 function gateContent(result: GateResult, revision: string) {
   if (!result.checks) return gateLog(result);
   return JSON.stringify({
+    ...(result.error ? { error: result.error.message } : {}),
     checks: result.checks.map(
       ({
         name,
@@ -2340,6 +2454,7 @@ function candidateGateOutcome(
   path: string,
   revision: string,
 ): GateOutcome {
+  if (result.unavailable) return "gate-not-run";
   if (result.changed) return "post-gate-changed";
   if (result.status !== 0) return "gate-failed";
   return unchanged(path, revision) ? "gate-passed" : "post-gate-changed";
@@ -2353,6 +2468,7 @@ async function candidateEvidence(
   config: Awaited<ReturnType<typeof configuration>>,
   gate: {
     started: (pid: number, timeoutMs: number) => void;
+    cleanupFailed: (detail: string) => void;
     // Each completed run saves its evidence; the final one with its gate-returned transition.
     recorded: (records: Evidence[]) => void;
     returned: (outcome: GateOutcome, records: Evidence[]) => void;
@@ -2384,8 +2500,13 @@ async function candidateEvidence(
   const reported = reportEvidence(run, revision, report);
   let gateKind: Evidence["kind"] = landing ? "landing-gate" : "gate";
   const executeGate = (path: string) =>
-    withVerifier(directory, run.worktree, revision, (execute) =>
-      verifyGate(run.worktree, pinned, path, gate.started, execute),
+    withVerifier(
+      directory,
+      run.worktree,
+      revision,
+      (execute) =>
+        verifyGate(run.worktree, pinned, path, gate.started, execute),
+      gate.cleanupFailed,
     );
   let result = await executeGate(log);
   let rerunLog: string | null = null;
@@ -4067,9 +4188,13 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           }
         }
       }
-      await recoverVerifier(directory);
+      await recoverInterruptedVerifier();
       retireInterruptedGates();
       retireInterruptedFullGates();
+      async function recoverInterruptedVerifier() {
+        const failure = await recoverVerifier(directory);
+        if (failure) event("factory", "verifier-cleanup-failed", failure);
+      }
       function retireInterruptedFullGates() {
         for (const [ticket, run] of Object.entries(state.runs)) {
           const gate = run.fullGate;
@@ -4630,6 +4755,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
                 deadline: at + timeoutMs,
               };
               commit(task.id, "gate-started", String(run.attempt));
+            },
+            cleanupFailed(detail) {
+              event(task.id, "verifier-cleanup-failed", detail);
             },
             recorded(records) {
               persistence!.record(task.id, records);
@@ -5483,6 +5611,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
                 },
                 run.log,
               ),
+            (detail) => event(task.id, "verifier-cleanup-failed", detail),
           );
           delete run.pid;
           commit(task.id, "setup-finished", run.log);
@@ -6141,12 +6270,13 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           };
           recordFullGate(ticket, run.fullGate);
         };
-        const { setupFailure, result } = await withVerifier(
+        let setupFailure: CommandResult | undefined;
+        const result = await withVerifier(
           directory,
           worktree,
           revision,
           async (execute) => {
-            const setupFailure = await prepareFullGate(
+            setupFailure = await prepareFullGate(
               worktree,
               pin,
               revision,
@@ -6154,13 +6284,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               started,
               execute,
             );
-            return {
-              setupFailure,
-              result:
-                setupFailure ??
-                (await verifyGate(worktree, pin, log, started, execute)),
-            };
+            return (
+              setupFailure ??
+              (await verifyGate(worktree, pin, log, started, execute))
+            );
           },
+          (detail) => event(ticket, "verifier-cleanup-failed", detail),
         );
         const intact = unchanged(worktree, gate.revision);
         removeFullWorktree(attempt.id);

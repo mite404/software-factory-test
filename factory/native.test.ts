@@ -1,9 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { rejects } from "node:assert/strict";
+import * as childProcess from "node:child_process";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { renameSync, symlinkSync } from "node:fs";
+import { readFileSync, renameSync, symlinkSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -7054,6 +7055,256 @@ test.each([
       expect(accepted.runs.B).toMatchObject({ kind: "running", base: second });
       expect(ledger.writes.map(({ sha }) => sha)).toEqual([second]);
       expect(messages).toHaveLength(3);
+    }
+  },
+);
+
+const isolatedGateModes = [
+  "advisory probe",
+  "advisory check",
+  "started advisory",
+  "disposable",
+  "stage",
+  "integrity",
+  "cleanup",
+  "restart cleanup",
+] as const;
+type IsolatedGateMode = (typeof isolatedGateModes)[number];
+
+async function isolatedGateFixture(mode: IsolatedGateMode) {
+  const f = await preparationFixture(() => "");
+  f.host.create = async () => "T-worker";
+  f.host.send = async () => {};
+  const path = join(f.root, ".factory.json");
+  const config = await Bun.file(path).json();
+  delete config.setup;
+  delete config.setupTimeoutMs;
+  config.permissions.scheduleGates = true;
+  config.scheduledGate = { landing: "true", schedule: "*/5 * * * *" };
+  await writeFile(path, JSON.stringify(config));
+  await migrateDefinition(f.root);
+  const yaml = join(f.root, "factory/config/factory.yaml");
+  const definition = Bun.YAML.parse(await readFile(yaml, "utf8"));
+  if (!definition || typeof definition !== "object")
+    throw new Error("Expected definition");
+  Reflect.deleteProperty(definition, "verify");
+  await writeFile(yaml, Bun.YAML.stringify(definition));
+  await writeFile(join(f.root, ".gitignore"), "/hidden/\n");
+  await mkdir(join(f.root, "factory/config/checks"), { recursive: true });
+  await writeFile(
+    join(f.root, "factory/config/checks/required.yaml"),
+    "order: 1\ncommand: 'true'\n",
+  );
+  await writeFile(
+    join(f.root, "factory/config/checks/canary.yaml"),
+    Bun.YAML.stringify({
+      order: 2,
+      command: "true # advisory",
+      required: false,
+      timeoutMs: 120,
+      ...(mode === "advisory probe"
+        ? {
+            capability: {
+              tool: "bash",
+              versionArgs: ["--version"],
+              coverage: ["fixture"],
+            },
+          }
+        : {}),
+    }),
+  );
+  f.git("add", "-A");
+  f.git("commit", "-qm", "schedule isolated fixture");
+  let now = 60_000;
+  const engine = f.factory(() => now);
+  await engine.tick("start");
+  await mkdir(join(f.worktree, "src"));
+  await writeFile(join(f.worktree, "src/value"), "candidate");
+  f.git("-C", f.worktree, "add", "src");
+  f.git("-C", f.worktree, "commit", "-qm", "candidate");
+  const revision = f.git("-C", f.worktree, "rev-parse", "HEAD");
+  await writeFile(
+    join(engine.directory, "A.report.json"),
+    JSON.stringify({
+      kind: "candidate",
+      attempt: 1,
+      revision,
+      insight: "Synthetic fixture",
+    }),
+  );
+  f.host.state = async () => "idle";
+  expect((await engine.tick("reconcile")).runs.A?.fullGate?.status).toBe(
+    "pending",
+  );
+
+  const session = join(engine.directory, "isolated-verifier");
+  const rootfs = join(f.root, ".git", "synthetic-rootfs");
+  await mkdir(join(rootfs, "bin"), { recursive: true });
+  await writeFile(
+    join(rootfs, "bin", "bash"),
+    "fixture: launcher execution is stubbed",
+  );
+  return {
+    f,
+    engine,
+    revision,
+    session,
+    rootfs,
+    due: () => {
+      now = 300_000;
+    },
+  };
+}
+
+const stalledVerifierPhase: Partial<Record<IsolatedGateMode, string>> = {
+  stage: "stage",
+  integrity: "integrity",
+  cleanup: "cleanup",
+  "restart cleanup": "cleanup",
+};
+
+function fixtureLauncher(mode: IsolatedGateMode, config: string) {
+  const started = "echo 42 > container.pid";
+  if (!/advisory|Required executable/.test(config)) return started;
+  switch (mode) {
+    case "started advisory":
+      return `${started}; exec sleep 20`;
+    case "disposable":
+      return `${started}; mkdir -p checkout/hidden/a; chmod 000 checkout/hidden; exit 1`;
+    case "advisory probe":
+    case "advisory check":
+      return "exec sleep 20";
+    default:
+      return started;
+  }
+}
+
+function stallVerifierPhase(mode: IsolatedGateMode, argv: string[]) {
+  const phase = stalledVerifierPhase[mode];
+  return (
+    phase !== undefined &&
+    argv[9] === phase &&
+    (phase !== "cleanup" || argv.at(-1) === "session")
+  );
+}
+
+function stubVerifierProcesses(mode: IsolatedGateMode, session: string) {
+  const realSpawn = childProcess.spawn;
+  let stalled = false;
+  const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(
+    new Proxy(realSpawn, {
+      apply(target, receiver, args) {
+        const [file, argv, options] = args;
+        if (file !== "/bin/bash" || !Array.isArray(argv))
+          return Reflect.apply(target, receiver, args);
+        if (stallVerifierPhase(mode, argv)) {
+          stalled = true;
+          return realSpawn(
+            file,
+            [...argv.slice(0, 5), "/bin/sleep", "20"],
+            options,
+          );
+        }
+        if (!argv.includes("/usr/bin/unshare"))
+          return Reflect.apply(target, receiver, args);
+        const body = fixtureLauncher(
+          mode,
+          readFileSync(join(session, "config.json"), "utf8"),
+        );
+        return realSpawn(
+          file,
+          [...argv.slice(0, 5), "/bin/bash", "-c", body],
+          options,
+        );
+      },
+    }),
+  );
+  const realTimer = globalThis.setTimeout;
+  const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+    new Proxy(realTimer, {
+      apply(target, receiver, args) {
+        if (stalled && args[1] === 30_000) {
+          stalled = false;
+          args[1] = 300;
+        }
+        return Reflect.apply(target, receiver, args);
+      },
+    }),
+  );
+  return () => {
+    timerSpy.mockRestore();
+    spawnSpy.mockRestore();
+  };
+}
+
+async function assertVerifierCleanupRecovery(
+  fixture: Awaited<ReturnType<typeof preparationFixture>>,
+  session: string,
+  directory: string,
+) {
+  const failures = () =>
+    factoryEvents(directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    );
+  await mkdir(session);
+  await fixture.factory(() => 300_000).tick("pause");
+  expect(failures()).toHaveLength(1);
+  expect((await readdir(directory)).includes("isolated-verifier")).toBe(false);
+  await fixture.factory(() => 300_000).tick("pause");
+  expect(failures()).toHaveLength(1);
+}
+
+function assertIsolatedGateProof(
+  directory: string,
+  revision: string,
+  mode: IsolatedGateMode,
+  state: State,
+) {
+  const proof = factoryEvidence(directory, "A")?.find(
+    ({ kind }) => kind === "gate",
+  );
+  if (!proof) throw new Error("Missing gate proof");
+  expect(proof.revision).toBe(revision);
+  const passed = ["started advisory", "disposable"].includes(mode);
+  expect(state.runs.A).toMatchObject({
+    fullGate: { status: passed ? "passed" : "failed" },
+  });
+  if (mode !== "disposable")
+    expect(evidenceContent(directory, "A", proof.sha256)).toContain(
+      "timed out",
+    );
+  expect(proof.outcome).toBe(passed ? "gate-passed" : "gate-not-run");
+}
+
+test.each(isolatedGateModes)(
+  "isolated native full gate handles %s",
+  async (mode) => {
+    if (process.platform !== "linux" || process.getuid?.() === 0) return;
+    const { f, engine, revision, session, rootfs, due } =
+      await isolatedGateFixture(mode);
+    const saved = process.env.FACTORY_VERIFIER_ROOTFS;
+    process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+    const restoreProcesses = stubVerifierProcesses(mode, session);
+    try {
+      due();
+      if (mode === "restart cleanup") {
+        await assertVerifierCleanupRecovery(f, session, engine.directory);
+        return;
+      }
+      assertIsolatedGateProof(
+        engine.directory,
+        revision,
+        mode,
+        await engine.tick("reconcile"),
+      );
+      expect(
+        (await readdir(engine.directory)).includes("isolated-verifier"),
+      ).toBe(false);
+    } finally {
+      restoreProcesses();
+      if (saved === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+      else process.env.FACTORY_VERIFIER_ROOTFS = saved;
+      await chmod(join(session, "checkout", "hidden"), 0o700).catch(() => {});
     }
   },
 );

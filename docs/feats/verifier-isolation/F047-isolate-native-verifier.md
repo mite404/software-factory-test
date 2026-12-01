@@ -49,7 +49,15 @@ separate operator preflight and should only run against a trusted checkout.
 The coordinator records the outer supervisor identity before releasing the launcher. On a
 timeout or restart it stops that process group and waits for the outer PID namespace to exit
 before removing OCI state. It does not signal a PID from runc's namespace-relative state file.
-If teardown cannot be confirmed, the gate cannot publish a pass. Usage remains disabled.
+If teardown cannot be confirmed, the gate cannot publish a pass. Missing launcher startup
+evidence makes the gate unavailable, even for a timed-out advisory probe or check. A timeout
+after confirmed startup retains the configured required or advisory policy.
+
+Coordinator helpers for staging, integrity checks, and cleanup each have a 30-second deadline.
+Cleanup restores access to disposable directories without following symlinks. After process
+liveness is settled, the coordinator retires the session before deleting it. Failed removal
+records `verifier-cleanup-failed` with the path for inspection and makes that gate unavailable;
+a retired directory never occupies the next verifier's active slot. Usage remains disabled.
 
 ### Prototype evidence (2026-12-01)
 
