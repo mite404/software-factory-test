@@ -12,9 +12,12 @@ type Check = {
   attempt: number;
   id: string;
   status: "pending" | "passed" | "failed";
+  // Both still fail the mandatory gate; reporting preserves the actual conclusion.
+  disposition?: "cancelled" | "skipped";
 };
 type CI = {
   available: boolean;
+  required?: string[];
   // Latest attributable attempt per check, even when the current rollup is incomplete.
   checks?: Check[];
   coverage: Coverage;
@@ -34,6 +37,7 @@ export type Publication = {
     available: boolean;
     coverage: Coverage;
     finding?: string | null;
+    prState?: "opened" | "closed-unmerged";
   };
   repairHold?: string;
 };
@@ -53,7 +57,11 @@ export type RemoteMonitoring = {
   review?(
     pr: number,
     merged?: boolean,
-  ): Promise<{ revision: string; finding: string | null }>;
+  ): Promise<{
+    revision: string;
+    finding: string | null;
+    prState?: "closed-unmerged";
+  }>;
   /** Find matching, active coverage. Null proves absence, not an ambiguous or failed read. */
   subscription(
     target: Target,
@@ -222,6 +230,10 @@ function actionsRun(
   return { id, attempt };
 }
 
+function reportDisposition(value: unknown) {
+  return value === "cancelled" || value === "skipped" ? value : undefined;
+}
+
 function publicGitHubRequest(url: URL) {
   return fetch(url, {
     redirect: "error",
@@ -281,7 +293,20 @@ export function publicPullReview(
         throw new Error("Incomplete GitHub PR review evidence");
       return response.json();
     }
-    const revision = reviewHead(await read(""), merged);
+    const pull = record(await read(""));
+    const head = record(pull.head).sha;
+    if (
+      !merged &&
+      pull.state === "closed" &&
+      pull.merged === false &&
+      matches(head, sha)
+    )
+      return {
+        revision: head,
+        finding: null,
+        prState: "closed-unmerged" as const,
+      };
+    const revision = reviewHead(pull, merged);
     const reviews = await read("/reviews?per_page=100");
     if (
       !Array.isArray(reviews) ||
@@ -333,7 +358,7 @@ export function publicActionsCI(
       await read(`runs/${id}/attempts/${attempt}/jobs?per_page=100`),
       "jobs",
     );
-    const checks = jobs.flatMap((job) => {
+    const checks = jobs.flatMap<Check>((job) => {
       const { name, id: check } = job;
       if (!matches(name, identifier))
         throw new Error("Invalid Actions job name");
@@ -346,8 +371,16 @@ export function publicActionsCI(
         job.check_run_url !== `${base}/check-runs/${check}`
       )
         throw new Error("Actions job does not match the exact run attempt");
+      const status = actionsCheckStatus(job);
+      const disposition = reportDisposition(job.conclusion);
       return [
-        { name, id: String(check), attempt, status: actionsCheckStatus(job) },
+        {
+          name,
+          id: String(check),
+          attempt,
+          status,
+          disposition,
+        },
       ];
     });
     const current = actionsRun(record(await read(`runs/${id}`)), revision);
@@ -387,18 +420,21 @@ function validChecks(value: unknown): value is Check[] {
   return (
     new Set(rows.map(({ name }) => name)).size === rows.length &&
     rows.every(
-      ({ name, attempt, id, status }) =>
+      ({ name, attempt, id, status, disposition }) =>
         matches(name, identifier) &&
         positive(attempt) &&
         matches(id, identifier) &&
-        (status === "pending" || status === "passed" || status === "failed"),
+        (status === "pending" || status === "passed" || status === "failed") &&
+        (disposition === undefined ||
+          (status === "failed" &&
+            reportDisposition(disposition) !== undefined)),
     )
   );
 }
 
 /** Only a current complete snapshot can report pending or a terminal result. */
 export function ciStatus(ci: CI) {
-  if (!ci.available || !ci.checks) return "unavailable";
+  if (!ci.available || !ci.checks?.length) return "unavailable";
   if (ci.checks.some(({ status }) => status === "failed")) return "failed";
   return ci.checks.every(({ status }) => status === "passed")
     ? "passed"
@@ -407,17 +443,55 @@ export function ciStatus(ci: CI) {
 
 function validReview(value: unknown) {
   if (value === undefined) return true;
-  const { pr, available, coverage, finding } = record(value);
+  const { pr, available, coverage, finding, prState } = record(value);
   return (
     positive(pr) &&
     typeof available === "boolean" &&
     validCoverage(record(coverage)) &&
-    (finding === undefined || finding === null || matches(finding, identifier))
+    validPRState(prState, available) &&
+    (finding == null || matches(finding, identifier))
+  );
+}
+
+function validPRState(state: unknown, available: boolean) {
+  if (state === "closed-unmerged") return !available;
+  return state === undefined || state === "opened";
+}
+
+function requiredNames(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    new Set(value).size === value.length &&
+    value.every((name: unknown) => matches(name, identifier))
+  );
+}
+
+function validCI(value: unknown) {
+  const { available, checks, required, coverage } = record(value);
+  if (typeof available !== "boolean" || !validCoverage(record(coverage)))
+    return false;
+  if (required !== undefined && !requiredNames(required)) return false;
+  return validCIResults(available, required, checks);
+}
+
+function validCIResults(
+  available: boolean,
+  required: string[] | undefined,
+  checks: unknown,
+) {
+  if (checks === undefined) return !available || required?.length === 0;
+  if (!validChecks(checks) || required?.length === 0) return false;
+  return !available || required === undefined || coversChecks(required, checks);
+}
+function coversChecks(required: string[], checks: Check[]) {
+  return (
+    checks.length === required.length &&
+    checks.every((c) => required.includes(c.name))
   );
 }
 
 /** Refuse malformed persisted delivery and monitoring records. */
-export function validPublication(value: unknown) {
+export function validPublication(value: unknown): value is Publication {
   const {
     repository,
     branch,
@@ -430,7 +504,6 @@ export function validPublication(value: unknown) {
     review,
     repairHold,
   } = record(value);
-  const { available, checks, coverage: ciCoverage } = record(ci);
   return (
     matches(repository, slug) &&
     matches(branch, branchName) &&
@@ -439,9 +512,7 @@ export function validPublication(value: unknown) {
     matches(worker, /^T-[\w-]+$/) &&
     matches(coordinator, /^T-[\w-]+$/) &&
     (pending === undefined || pending === "push" || pending === "pr") &&
-    typeof available === "boolean" &&
-    validCoverage(record(ciCoverage)) &&
-    ((!available && checks === undefined) || validChecks(checks)) &&
+    validCI(ci) &&
     (repairHold === undefined || matches(repairHold, identifier)) &&
     validReview(review)
   );
@@ -475,18 +546,17 @@ function currentAttempt(check: Check, prior: Check | undefined) {
     check.attempt > prior.attempt ||
     (check.attempt === prior.attempt &&
       check.id === prior.id &&
-      (prior.status === "pending" || check.status === prior.status))
+      (prior.status === "pending" ||
+        (check.status === prior.status &&
+          (!prior.disposition || check.disposition === prior.disposition))))
   );
 }
 
 function reconcileChecks(ci: CI, required: string[], checks: Check[]) {
-  if (!Array.isArray(required) || !validChecks(checks)) return;
+  if (!requiredNames(required) || !Array.isArray(checks)) return;
+  if (!required.length) return emptyPolicy(ci, checks);
+  if (!validChecks(checks)) return;
   const names = new Set(required);
-  if (
-    names.size !== required.length ||
-    ![...names].every((name) => matches(name, identifier))
-  )
-    return;
 
   const latest = new Map(ci.checks?.map((check) => [check.name, check]));
   const attributable = checks.filter(({ name }) => names.has(name));
@@ -505,9 +575,19 @@ function reconcileChecks(ci: CI, required: string[], checks: Check[]) {
     a.name.localeCompare(b.name),
   );
   return {
-    ci: { ...ci, available, checks: known.length ? known : undefined },
+    ci: {
+      ...ci,
+      available,
+      required,
+      checks: known.length ? known : undefined,
+    },
     incomplete,
   };
+}
+
+function emptyPolicy(ci: CI, checks: Check[]) {
+  if (checks.length || ci.checks) return;
+  return { ci: { ...ci, available: true, required: [] }, incomplete: false };
 }
 
 async function ciEvidence(adapter: RemoteMonitoring, publication: Publication) {
@@ -540,11 +620,15 @@ async function reviewFinding(
 ) {
   try {
     const result = await adapter.review?.(pr);
-    if (
-      result?.revision === revision &&
-      (result.finding === null || matches(result.finding, identifier))
-    )
-      return { available: true, finding: result.finding };
+    if (result?.revision !== revision) return { available: false };
+    if (result.prState === "closed-unmerged")
+      return { available: false, prState: "closed-unmerged" as const };
+    if (result.finding === null || matches(result.finding, identifier))
+      return {
+        available: true,
+        finding: result.finding,
+        prState: "opened" as const,
+      };
   } catch {
     // Read failure neither clears a review nor becomes a finding.
   }

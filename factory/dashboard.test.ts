@@ -15,6 +15,320 @@ import { startDashboard } from "./dashboard";
 import { installControlToken } from "./control-token";
 import { tasks } from "./native";
 import { lifecycleStatus, openPersistence } from "./persistence";
+import type { Publication } from "./remote-monitoring";
+
+test("effectiveness keeps first CI failure, excludes stale proof and reports timed flow from durable events", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-effectiveness-"));
+  execFileSync("git", ["init", "-q", root]);
+  const directory = join(root, ".git/factory");
+  const server = startDashboard({ root, port: 0 });
+  const url = `http://localhost:${server.port}/api/effectiveness`;
+  const first = "a".repeat(40);
+  const second = "b".repeat(40);
+  const thread = "T-original" as const;
+  const canary = "SECRET-report-path";
+  const base = Date.now() - 120_000;
+  let at = base;
+  const tick = (seconds: number) => {
+    at = base + seconds * 1_000;
+  };
+  try {
+    expect(await (await fetch(url)).json()).toEqual({ durable: "missing" });
+    const storage = openPersistence(directory, [], () => at);
+    const publication = (
+      revision: string,
+      attempt: number,
+      checkAttempt: number,
+      status: "passed" | "failed",
+    ) => ({
+      repository: "owner/repo",
+      branch: "main",
+      revision,
+      attempt,
+      worker: thread,
+      coordinator: "T-private-coordinator" as const,
+      ci: {
+        available: true,
+        checks: [
+          {
+            name: "tests",
+            attempt: checkAttempt,
+            id: `${checkAttempt}`,
+            status,
+          },
+        ],
+        coverage: { status: "absent" as const },
+      },
+    });
+    const failed = publication(first, 1, 1, "failed");
+    const repaired = publication(second, 2, 1, "passed");
+    const event = (
+      seconds: number,
+      ticket: string,
+      action: string,
+      detail: string,
+    ) => {
+      tick(seconds);
+      storage.event(ticket, action, detail);
+    };
+    event(0, "A", "admitted", canary);
+    event(3, "A", "sent", thread);
+    const report = (revision: string, attempt = 1) =>
+      JSON.stringify({ revision, attempt, reportKind: "candidate" });
+    event(14, "A", "report-received", report(first));
+    event(17, "A", "gate-started", "1");
+    event(
+      23,
+      "A",
+      "gate-returned",
+      JSON.stringify({ attempt: 1, gateOutcome: "gate-passed" }),
+    );
+    const firstGate = JSON.stringify({ revision: first, id: "first-gate" });
+    const repairedGate = JSON.stringify({
+      revision: second,
+      id: "repaired-gate",
+    });
+    event(38, "A", "landed-pending-full", firstGate);
+    event(39, "A", "full-gate-failed", firstGate);
+    event(40, "A", "publication-monitoring", JSON.stringify(failed));
+    event(
+      42,
+      "A",
+      "publication-monitoring",
+      JSON.stringify(publication(first, 1, 2, "passed")),
+    );
+    event(44, "A", "publication-monitoring", JSON.stringify(failed));
+    event(
+      47,
+      "A",
+      "rejected",
+      JSON.stringify({ attempt: 1, nextAttempt: 2, reason: "gate-failed" }),
+    );
+    event(
+      48,
+      "A",
+      "rejected",
+      JSON.stringify({ attempt: 1, nextAttempt: 2, reason: "gate-failed" }),
+    );
+    event(50, "A", "sent", thread);
+    event(61, "A", "report-received", report(second, 2));
+    event(70, "A", "landed-pending-full", repairedGate);
+    event(72, "A", "full-gate-passed", repairedGate);
+    event(79, "B", "report-received", report(second));
+    event(
+      83,
+      "B",
+      "publication-monitoring",
+      JSON.stringify(publication(first, 1, 1, "passed")),
+    );
+    tick(101);
+    storage.commit(
+      {
+        enabled: true,
+        runs: {
+          A: {
+            kind: "done",
+            revision: second,
+            attempt: 2,
+            thread,
+            insight: canary,
+            acceptedAt: at,
+          },
+          B: {
+            kind: "running",
+            attempt: 1,
+            thread,
+            base: first,
+            worktree: canary,
+            delivery: "sent",
+          },
+        },
+        publications: { A: repaired, B: publication(first, 1, 1, "passed") },
+      },
+      "A",
+      "publication-monitoring",
+      JSON.stringify(repaired),
+    );
+    storage.close();
+    const before = await readFile(join(directory, "state.sqlite"));
+    const response = await fetch(url);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).not.toContain(canary);
+    expect(body).not.toContain("T-private-coordinator");
+    expect(JSON.parse(body)).toMatchObject({
+      durable: "available",
+      cohorts: [
+        {
+          firstPassCI: { numerator: 0, denominator: 1, eligible: 2 },
+          flow: {
+            queueToStart: { medianMs: 3_000, count: 1 },
+            startToFirstProof: { medianMs: 11_000, count: 1 },
+            verification: { medianMs: 6_000, count: 1 },
+            integration: { medianMs: 15_000, count: 1 },
+          },
+          repair: { confirmedNativeRepairs: 1 },
+        },
+      ],
+      deliveries: [
+        {
+          ticket: "A",
+          initialCI: "failed",
+          currentCI: "passed",
+          recovery: { rejectedAttempts: [1], repaired: true },
+          repair: { window: "under-observation", coverage: "unavailable" },
+        },
+        {
+          ticket: "B",
+          initialCI: "stale-revision",
+          currentCI: "stale-revision",
+          unfinishedAgeMs: null,
+        },
+      ],
+    });
+    expect((await fetch(`${url}?ticket=../../etc`)).status).toBe(400);
+    expect((await fetch(url, { method: "POST" })).status).toBe(405);
+    expect(await readFile(join(directory, "state.sqlite"))).toEqual(before);
+  } finally {
+    await server.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("effectiveness does not count non-success conclusions or an unmonitored direct commit as green", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-effectiveness-cohort-"));
+  execFileSync("git", ["init", "-q", root]);
+  const server = startDashboard({ root, port: 0 });
+  const old = Date.parse("2020-01-01T00:00:00Z");
+  const revision = "a".repeat(40);
+  const thread = "T-worker";
+  const landed = {
+    kind: "done",
+    revision,
+    attempt: 1,
+    thread,
+    acceptedAt: old,
+    insight: "private",
+  } as const;
+  const observation = (ci: Partial<Publication["ci"]>): Publication => ({
+    repository: "owner/repo",
+    branch: "main",
+    revision,
+    attempt: 1,
+    worker: thread,
+    coordinator: "T-owner",
+    ci: { available: true, coverage: { status: "absent" }, ...ci },
+  });
+  const check = {
+    name: "quality",
+    id: "12",
+    attempt: 1,
+    status: "failed",
+  } as const;
+  const closed = {
+    ...observation({ checks: [{ ...check, disposition: "cancelled" }] }),
+    review: {
+      pr: 12,
+      available: false,
+      coverage: { status: "absent" },
+      prState: "closed-unmerged",
+    },
+  } satisfies Publication;
+  const publications = {
+    closed,
+    disabled: observation({ required: [] }),
+    passed: observation({ checks: [{ ...check, status: "passed" }] }),
+    skipped: observation({ checks: [{ ...check, disposition: "skipped" }] }),
+    unavailable: observation({
+      available: false,
+      required: ["quality", "guard"],
+      checks: [{ ...check, status: "passed" }],
+    }),
+  };
+  try {
+    const storage = openPersistence(join(root, ".git/factory"), [], () => old);
+    for (const [ticket, publication] of Object.entries(publications)) {
+      storage.event(
+        ticket,
+        "report-received",
+        JSON.stringify({ revision, attempt: 1, reportKind: "candidate" }),
+      );
+      storage.event(
+        ticket,
+        "publication-monitoring",
+        JSON.stringify(publication),
+      );
+    }
+    storage.commit(
+      {
+        enabled: true,
+        runs: {
+          closed: landed,
+          direct: landed,
+          disabled: landed,
+          passed: landed,
+          skipped: landed,
+          unavailable: landed,
+        },
+        publications,
+      },
+      "factory",
+      "fixture",
+      "",
+    );
+    storage.close();
+    const response = await fetch(
+      `http://localhost:${server.port}/api/effectiveness?repairWindowDays=1`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      repairWindowDays: 1,
+      cohorts: [
+        {
+          firstPassCI: {
+            numerator: 1,
+            denominator: 1,
+            eligible: 6,
+            coverage: 1 / 6,
+          },
+          outcomes: {
+            closedUnmergedPRs: 1,
+            mergedDeliveries: 0,
+            locallyAccepted: 6,
+            published: 5,
+          },
+          repair: {
+            mature: 6,
+            underObservation: 0,
+            confirmed: null,
+            coverage: "unavailable",
+          },
+        },
+      ],
+      deliveries: [
+        {
+          ticket: "closed",
+          currentCI: "cancelled",
+          pullRequests: [{ pr: 12, state: "closed-unmerged" }],
+        },
+        {
+          ticket: "direct",
+          currentCI: "unavailable",
+          merge: null,
+          publication: null,
+          pullRequests: [],
+        },
+        { ticket: "disabled", currentCI: "no-ci" },
+        { ticket: "passed", currentCI: "passed" },
+        { ticket: "skipped", currentCI: "skipped" },
+        { ticket: "unavailable", currentCI: "unavailable" },
+      ],
+    });
+  } finally {
+    await server.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("automation POSTs require token and exact origin, queue only, and never expose prompts", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-dashboard-controls-"));
