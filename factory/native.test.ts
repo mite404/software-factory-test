@@ -1130,6 +1130,35 @@ test.each(["explicit creation", "pre-push intent", "setup retry"])(
   },
 );
 
+async function expectRecoveredPreparedPR(
+  scenario: string,
+  root: string,
+  repository: string,
+  revision: string,
+) {
+  if (scenario !== "prepared") return;
+  const dashboard = startDashboard({ root, port: 0 });
+  try {
+    const response = await fetch(
+      `http://localhost:${dashboard.port}/api/effectiveness`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      cohorts: [{ firstPassCI: { numerator: 0, denominator: 1 } }],
+      deliveries: [
+        {
+          ticket: "A",
+          initialCI: "failed",
+          currentCI: "passed",
+          pullRequests: [{ repository, pr: 7, state: "merged", revision }],
+        },
+      ],
+    });
+  } finally {
+    await dashboard.stop();
+  }
+}
+
 test.each(["prepared", "no watch", "ended watch"])(
   "a merged PR retains exact-head proof after ownership transfers (%s)",
   async (scenario) => {
@@ -1195,6 +1224,11 @@ test.each(["prepared", "no watch", "ended watch"])(
       "fixture",
       "Watch ended when GitHub merged the PR",
     );
+    storage.event(
+      "A",
+      "report-received",
+      JSON.stringify({ revision, attempt: 1, reportKind: "candidate" }),
+    );
     storage.close();
     f.git(
       "remote",
@@ -1240,7 +1274,10 @@ test.each(["prepared", "no watch", "ended watch"])(
       return readPullRequest(f.root, pr, () => JSON.stringify(pages));
     };
     let status: "failed" | "passed" = "failed";
-    let ciAttempt = 2;
+    const firstCheckAttempt = { prepared: 1, "no watch": 2, "ended watch": 2 }[
+      scenario
+    ];
+    let ciAttempt = firstCheckAttempt;
     let rerun = scenario === "ended watch";
     f.host.remoteMonitoring = {
       repository,
@@ -1290,13 +1327,22 @@ test.each(["prepared", "no watch", "ended watch"])(
     await rejects(engine.recordMerge(input, "T-new"), refusal[scenario]);
     badRollup = false;
     redRollup = false;
+    async function verifyPreparedFailure() {
+      if (scenario !== "prepared") return;
+      await rejects(f.factory().recordMerge(input, "T-new"), /green checks/);
+      expect(factoryStatus(engine.directory).publications?.A).toMatchObject({
+        pending: "pr",
+        ci: { available: false, checks: [{ attempt: 1, status: "failed" }] },
+      });
+    }
+    await verifyPreparedFailure();
     status = "passed";
     ciAttempt = 1;
     await rejects(f.factory().recordMerge(input, "T-new"), /green checks/);
     expect(
       factoryStatus(engine.directory).publications?.A?.ci.checks?.[0],
-    ).toMatchObject({ attempt: 2, status: "failed" });
-    ciAttempt = 3;
+    ).toMatchObject({ attempt: firstCheckAttempt, status: "failed" });
+    ciAttempt = firstCheckAttempt + 1;
     if (rerun) {
       await rejects(engine.recordMerge(input, "T-new"), /green checks/);
       expect(
@@ -1309,6 +1355,7 @@ test.each(["prepared", "no watch", "ended watch"])(
     expect(recorded.runs.A).toMatchObject({
       merge: { pr: 7, commit, evidence: { monitoredRepository: repository } },
     });
+    await expectRecoveredPreparedPR(scenario, f.root, repository, revision);
     const moved = await engine.handoff(
       { owner: "T-new", decision: "Take over recorded merge" },
       "T-next",

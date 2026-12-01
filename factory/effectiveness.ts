@@ -150,15 +150,14 @@ function firstCI(
   worker: string | null,
 ): CIState {
   if (!first || !worker) return "unavailable";
-  const initial = history.filter(
-    (p) => !p.pending && p.attempt === 1 && p.worker === worker,
-  );
+  const initial = history.filter((p) => p.attempt === 1 && p.worker === worker);
   const exact = initial.filter((p) => p.revision === first);
-  if (!exact.length) return initial.length ? "stale-revision" : "unavailable";
+  if (!exact.length)
+    return initial.some((p) => !p.pending) ? "stale-revision" : "unavailable";
   // Never combine successes from different repositories or required-check sets.
   const scopes = new Set(
     exact
-      .filter(({ ci }) => ci.available)
+      .filter(({ pending, ci }) => !pending && ci.available)
       .map(({ repository, ci }) =>
         JSON.stringify([
           repository,
@@ -166,7 +165,7 @@ function firstCI(
         ]),
       ),
   );
-  const outcomes = exact.map(({ ci }) => initialSnapshot(ci));
+  const outcomes = exact.map(initialSnapshot);
   return (
     (
       ["failed", "cancelled", "skipped", "passed", "pending", "no-ci"] as const
@@ -176,14 +175,14 @@ function firstCI(
   );
 }
 
-function initialSnapshot(ci: Publication["ci"]): CIState {
+function initialSnapshot({ ci, pending }: Publication): CIState {
   const first = ci.checks?.filter((c) => c.attempt === 1) ?? [];
   // Partial snapshots may prove an attributable first failure, never a passing set.
   const terminal = (["failed", "cancelled", "skipped"] as const).find((s) =>
     first.some((c) => (c.disposition ?? c.status) === s),
   );
   if (terminal) return terminal;
-  return first.length === (ci.checks?.length ?? 0)
+  return !pending && first.length === (ci.checks?.length ?? 0)
     ? inspectCI(ci)
     : "unavailable";
 }
@@ -422,10 +421,26 @@ function recovery(events: Facts, run: Run | undefined, worker: string | null) {
   };
 }
 
-function pullRequests(
-  history: ReturnType<typeof publicationHistory>,
+function confirmedMergedPR(
   run: Run | undefined,
+  publication: Publication | undefined,
 ) {
+  if (
+    run?.kind !== "done" ||
+    !publication ||
+    run.merge?.evidence?.monitoredRepository !== publication.repository ||
+    !fullyVerified(run, publication)
+  )
+    return;
+  return {
+    repository: publication.repository,
+    pr: run.merge.pr,
+    revision: publication.revision,
+    state: "merged" as const,
+  };
+}
+
+function publishedPRs(history: ReturnType<typeof publicationHistory>) {
   const requests = new Map<
     string,
     {
@@ -444,8 +459,20 @@ function pullRequests(
       revision: p.revision,
     });
   }
+  return requests;
+}
+
+function pullRequests(
+  history: ReturnType<typeof publicationHistory>,
+  run: Run | undefined,
+  publication: Publication | undefined,
+) {
+  const requests = publishedPRs(history);
+  const confirmed = confirmedMergedPR(run, publication);
   const merge = run?.kind === "done" ? run.merge : undefined;
-  if (merge) {
+  if (confirmed)
+    requests.set(`${confirmed.repository}:${confirmed.pr}`, confirmed);
+  else if (merge) {
     const match = [...requests.entries()].find(
       ([, pr]) =>
         pr.pr === merge.pr &&
@@ -836,7 +863,7 @@ function delivery(records: {
     accepted: landing.accepted,
     firstLanding: landing.firstLanding,
     merge: landing.merge,
-    pullRequests: pullRequests(history, run),
+    pullRequests: pullRequests(history, run, publication),
     publication: publicationReference(publication, history),
     postLandingGate: postLandingGate(run?.fullGate),
     repair: repairWindow(
