@@ -42,6 +42,7 @@ import {
 import { startDashboard } from "./dashboard";
 import { deliverAlerts } from "./watchdog";
 import { audit } from "./audit";
+import { publicActionsCI } from "./remote-monitoring";
 import { parseWorkerReport, workerReportExamples } from "./worker-report";
 import {
   factoryDefinition,
@@ -748,16 +749,36 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     required: ["test", "lint"],
     checks: [
       { name: "test", attempt, id: `test-${attempt}`, status },
-      { name: "lint", attempt: 1, id: "lint-1", status: "passed" as const },
+      { name: "lint", attempt: 1, id: "2", status: "passed" as const },
     ],
   });
   let registrationCalls = 0;
   const subscriptions = new Map<string, string>();
   const adapter: NonNullable<NativeHost["remoteMonitoring"]> = {
     repository: "fixture/disposable",
-    async ci() {
-      return rollup(1, "pending");
-    },
+    ci: publicActionsCI(
+      "fixture/disposable",
+      { workflow: "ci.yml", required: ["test", "lint"] },
+      async ({ pathname }) => {
+        const run = { id: 12, run_attempt: 1, head_sha: revision };
+        if (pathname.endsWith("/workflows/ci.yml/runs"))
+          return Response.json({ total_count: 1, workflow_runs: [run] });
+        if (pathname.endsWith("/runs/12")) return Response.json(run);
+        if (!pathname.endsWith("/runs/12/attempts/1/jobs"))
+          return new Response(null, { status: 404 });
+        const jobs = ["test", "lint"].map((name, i) => ({
+          name,
+          id: i + 1,
+          run_id: run.id,
+          run_attempt: 1,
+          head_sha: revision,
+          check_run_url: `https://api.github.com/repos/fixture/disposable/check-runs/${i + 1}`,
+          status: name === "lint" ? "completed" : "in_progress",
+          conclusion: name === "lint" ? "success" : null,
+        }));
+        return Response.json({ total_count: jobs.length, jobs });
+      },
+    ),
     async subscription(target) {
       return subscriptions.get(target.coordinator) ?? null;
     },
@@ -823,7 +844,16 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     await dashboard.stop();
   }
   await f.factory().tick("reconcile", owner);
+  const events = factoryEvents(engine.directory)?.filter(
+    ({ action }) => action === "publication-monitoring",
+  );
+  expect(events?.length).toBeGreaterThan(0);
   await f.factory().tick("reconcile", owner);
+  expect(
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "publication-monitoring",
+    ),
+  ).toEqual(events);
   expect(factoryStatus(engine.directory).publications?.A?.ci.coverage).toEqual({
     status: "watching",
     subscription: "T-owner-subscription",

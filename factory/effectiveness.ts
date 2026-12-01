@@ -31,6 +31,7 @@ const actions = [
   "escalated",
   "parked",
   "repair-resumed",
+  "rebase-intended",
   "rebased",
   "blocked",
   "uncertain",
@@ -58,7 +59,7 @@ const timeBasis = {
     "First worker attempt's gate start to its recorded return, including internal reruns",
   reviewWait: "First sent cold-review request to its exact candidate verdict",
   integration:
-    "Passing gate or matching review clearance to local landing of the same candidate",
+    "Pre-landing gate or review clearance to local landing of the same SHA and worker attempt",
   blocked:
     "Recorded stop to recorded continuation or landing, summed per delivery; open stops separate",
   unfinishedAge:
@@ -539,22 +540,65 @@ function landedAt(run: Extract<Run, { kind: "done" }> | undefined) {
   return run?.fullGate?.landedAt ?? run?.acceptedAt;
 }
 
-function integrationTime(
-  first: string | null,
-  landing: Facts[number] | undefined,
-  review: ReturnType<typeof reviewFlow>,
-  gate: ReturnType<typeof gateFlow>,
-) {
-  const cleared = review.sent
-    ? review.result?.fields.kind === "pass"
-      ? review.result
-      : undefined
-    : gate.returned?.fields.gateOutcome === "gate-passed"
-      ? gate.returned
+function gateRevision(events: Facts, gate: Facts[number]) {
+  if (gate.fields.revision !== undefined) return revision(gate.fields.revision);
+  // Legacy gate events omit the SHA. A later rebase can change HEAD without a new report.
+  const source = events.findLast(
+    (e) =>
+      e.id < gate.id &&
+      (e.action === "rebase-intended" ||
+        e.action === "rebased" ||
+        (e.action === "report-received" &&
+          e.fields.reportKind === "candidate")),
+  );
+  return source?.action === "report-received" &&
+    source.fields.attempt === gate.fields.attempt
+    ? revision(source.fields.revision)
+    : null;
+}
+
+function localLanding(events: Facts, run: Extract<Run, { kind: "done" }>) {
+  const landing = events.findLast((e) => landed(e) === run.revision);
+  if (run.fullGate)
+    return landing?.action === "landed-pending-full" &&
+      landing.fields.id === run.fullGate.id
+      ? landing
       : undefined;
-  const head = revision(cleared?.fields.revision) ?? first;
-  return landing && head && landed(landing) === head
-    ? elapsed(cleared, landing)
+  return landing?.action === "accepted" ? landing : undefined;
+}
+
+function preLandingClearance(
+  events: Facts,
+  ticket: string,
+  run: Extract<Run, { kind: "done" }>,
+  landing: Facts[number],
+) {
+  const decision = events.findLast((e) => {
+    if (e.id >= landing.id || e.fields.attempt !== run.attempt) return false;
+    if (e.action === "gate-returned")
+      return gateRevision(events, e) === run.revision;
+    return (
+      (e.action === "review-sent" || e.action === "review-verdict") &&
+      e.fields.ticket === ticket &&
+      e.fields.revision === run.revision &&
+      e.fields.stage === "post-graft"
+    );
+  });
+  if (
+    decision?.action === "gate-returned" &&
+    decision.fields.gateOutcome === "gate-passed"
+  )
+    return decision;
+  if (decision?.action === "review-verdict" && decision.fields.kind === "pass")
+    return decision;
+}
+
+function integrationTime(events: Facts, ticket: string, run: Run | undefined) {
+  if (run?.kind !== "done" || !attempt(run.attempt) || !revision(run.revision))
+    return null;
+  const landing = localLanding(events, run);
+  return landing
+    ? elapsed(preLandingClearance(events, ticket, run, landing), landing)
     : null;
 }
 
@@ -564,9 +608,7 @@ function deliveryFlow(
   ticket: string,
   worker: string | null,
   firstProof: Facts[number] | undefined,
-  firstRevision: string | null,
-  firstLanding: Facts[number] | undefined,
-  done: boolean,
+  run: Run | undefined,
 ) {
   const admission = events.find((e) => e.action === "admitted");
   const start = events.find((e) => e.action === "sent" && e.detail === worker);
@@ -574,13 +616,14 @@ function deliveryFlow(
   const review = reviewFlow(events, ticket);
   const ageStart = admission ?? start;
   const blocked = blockedFlow(events, now);
+  const done = fullyVerified(run);
   return {
     flow: {
       queueToStart: elapsed(admission, start),
       startToFirstProof: elapsed(start, firstProof),
       verification: gate.duration,
       reviewWait: review.duration,
-      integration: integrationTime(firstRevision, firstLanding, review, gate),
+      integration: integrationTime(events, ticket, run),
       blocked: blocked.completedMs,
     },
     openBlockedAgeMs: blocked.openAgeMs,
@@ -805,16 +848,7 @@ function delivery(records: {
       windowMs,
       recoveryFacts.repaired ? head : null,
     ),
-    ...deliveryFlow(
-      events,
-      now,
-      ticket,
-      worker,
-      firstProof,
-      firstRevision,
-      landing.firstEvent,
-      fullyVerified(run),
-    ),
+    ...deliveryFlow(events, now, ticket, worker, firstProof, run),
     recovery: recoveryFacts,
     sources: sources(events, history, evidence),
   };
@@ -884,8 +918,9 @@ function outcomes(rows: ReturnType<typeof delivery>[]) {
 function cohort(rows: ReturnType<typeof delivery>[]) {
   const eligible = rows.filter((row) => row.eligibleCI);
   const numerator = eligible.filter((row) => row.initialCI === "passed").length;
-  const denominator =
-    numerator + eligible.filter((row) => row.initialCI === "failed").length;
+  const denominator = eligible.filter(({ initialCI }) =>
+    ["passed", "failed", "cancelled", "skipped"].includes(initialCI),
+  ).length;
   const unfinished = rows.filter((row) => row.unfinished);
   const byState = Object.fromEntries(
     [...Map.groupBy(eligible, (row) => row.currentCI)].map(([state, group]) => [
@@ -1026,9 +1061,9 @@ export function effectivenessReport(
     methodology: {
       timeBasis,
       firstPassFormula:
-        "passed / (passed + failed); coverage = known outcomes / eligible deliveries",
+        "passed / (passed + failed + cancelled + skipped); coverage = known outcomes / eligible deliveries",
       firstPassExclusions:
-        "No initial identity or outcome, pending, unavailable, stale, cancelled, skipped, no CI",
+        "No initial identity or outcome, pending, unavailable, stale, no CI",
       flowFormula:
         "Observed elapsed milliseconds only; median and nearest-rank p90; count / eligible",
       flowExclusions:

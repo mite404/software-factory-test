@@ -2142,17 +2142,18 @@ new freshness event.
   missing dimensions stay unknown. They are not comparable rankings.
 - First-pass CI uses the attempt-1 candidate SHA and attempt-1 remote jobs. A recorded initial
   failure remains a failure after reruns and repairs. Only complete initial passing sets count as
-  successes. The rate uses observed passes and failures, while coverage uses all eligible
-  deliveries, including missing and inconclusive checks. A rebased SHA does not vouch for an
-  earlier SHA. Cancelled and skipped are non-green and excluded from that rate. Legacy generic
+  successes. The rate uses observed passes, failures, cancellations, and skips, while coverage
+  uses all eligible deliveries, including missing and inconclusive checks. A rebased SHA does not
+  vouch for an earlier SHA. Cancelled and skipped count only in the denominator. Legacy generic
   failures cannot distinguish their original provider conclusion. `no-ci` requires an explicitly
   empty recorded policy; no monitoring record means unavailable.
 - Local acceptance, first landing, remote publication, PR status and merge, and the scheduled full
   gate remain separate. A locally accepted ticket with no PR record gets no synthetic PR.
 - Flow durations use recorded start and end events, in milliseconds. Each measure includes its
   count, eligible population, median and nearest-rank p90. Missing boundaries do not count as
-  zero. Unfinished and open-blocked age are reported separately from completed intervals. None of
-  these clocks measure active coding time.
+  zero. Integration uses pre-landing clearance for the landed SHA and worker attempt, not the
+  first attempt's clearance. Unfinished and open-blocked age are separate from completed
+  intervals. None of these clocks measure active coding time.
 - A mature repair window is not evidence of a defect-free landing. Native holds can identify
   suspected repairs. A scheduled gate failure followed by a verified same-worker landing can
   confirm native remediation, not a product defect. The store does not systematically record

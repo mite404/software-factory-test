@@ -379,7 +379,7 @@ export function publicActionsCI(
           id: String(check),
           attempt,
           status,
-          disposition,
+          ...(disposition && { disposition }),
         },
       ];
     });

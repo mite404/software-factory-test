@@ -84,9 +84,10 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
       JSON.stringify({ attempt: 1, gateOutcome: "gate-passed" }),
     );
     const firstGate = JSON.stringify({ revision: first, id: "first-gate" });
+    const repairedGateId = "00000000-0000-4000-8000-000000000001";
     const repairedGate = JSON.stringify({
       revision: second,
-      id: "repaired-gate",
+      id: repairedGateId,
     });
     event(38, "A", "landed-pending-full", firstGate);
     event(39, "A", "full-gate-failed", firstGate);
@@ -112,6 +113,19 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
     );
     event(50, "A", "sent", thread);
     event(61, "A", "report-received", report(second, 2));
+    const review = (ticket: string, revision: string, attempt: number) => ({
+      ticket,
+      revision,
+      attempt,
+      stage: "post-graft",
+    });
+    event(62, "A", "review-sent", JSON.stringify(review("A", second, 2)));
+    event(
+      67,
+      "A",
+      "review-verdict",
+      JSON.stringify({ ...review("A", second, 2), kind: "pass" }),
+    );
     event(70, "A", "landed-pending-full", repairedGate);
     event(72, "A", "full-gate-passed", repairedGate);
     event(79, "B", "report-received", report(second));
@@ -121,6 +135,51 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
       "publication-monitoring",
       JSON.stringify(publication(first, 1, 1, "passed")),
     );
+    event(84, "C", "report-received", report(first));
+    event(85, "C", "gate-started", "1");
+    event(
+      86,
+      "C",
+      "gate-returned",
+      JSON.stringify({ attempt: 1, gateOutcome: "gate-passed" }),
+    );
+    event(87, "C", "review-sent", JSON.stringify(review("C", first, 1)));
+    event(
+      88,
+      "C",
+      "review-verdict",
+      JSON.stringify({ ...review("C", first, 1), kind: "issues" }),
+    );
+    event(
+      89,
+      "C",
+      "rebased",
+      JSON.stringify({ from: first, source: first, revision: second }),
+    );
+    event(
+      90,
+      "C",
+      "gate-returned",
+      JSON.stringify({
+        attempt: 1,
+        revision: second,
+        gateOutcome: "gate-passed",
+      }),
+    );
+    event(91, "C", "review-sent", JSON.stringify(review("C", second, 1)));
+    event(
+      92,
+      "C",
+      "review-verdict",
+      JSON.stringify({ ...review("C", second, 1), kind: "pass" }),
+    );
+    event(
+      96,
+      "C",
+      "review-verdict",
+      JSON.stringify({ ...review("C", second, 2), kind: "pass" }),
+    );
+    event(100, "C", "accepted", second);
     tick(101);
     storage.commit(
       {
@@ -133,6 +192,17 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
             thread,
             insight: canary,
             acceptedAt: at,
+            definition: "d".repeat(64),
+            acceptedBase: first,
+            fullGate: {
+              id: repairedGateId,
+              revision: second,
+              base: first,
+              definition: "d".repeat(64),
+              landedAt: base + 70_000,
+              status: "passed",
+              exit: 0,
+            },
           },
           B: {
             kind: "running",
@@ -141,6 +211,16 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
             base: first,
             worktree: canary,
             delivery: "sent",
+            definition: "d".repeat(64),
+          },
+          C: {
+            kind: "done",
+            revision: second,
+            attempt: 1,
+            thread,
+            insight: "",
+            acceptedAt: base + 100_000,
+            definition: "d".repeat(64),
           },
         },
         publications: { A: repaired, B: publication(first, 1, 1, "passed") },
@@ -160,12 +240,12 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
       durable: "available",
       cohorts: [
         {
-          firstPassCI: { numerator: 0, denominator: 1, eligible: 2 },
+          firstPassCI: { numerator: 0, denominator: 1, eligible: 3 },
           flow: {
             queueToStart: { medianMs: 3_000, count: 1 },
             startToFirstProof: { medianMs: 11_000, count: 1 },
-            verification: { medianMs: 6_000, count: 1 },
-            integration: { medianMs: 15_000, count: 1 },
+            verification: { medianMs: 3_500, count: 2 },
+            integration: { medianMs: 5_500, count: 2 },
           },
           repair: { confirmedNativeRepairs: 1 },
         },
@@ -177,12 +257,17 @@ test("effectiveness keeps first CI failure, excludes stale proof and reports tim
           currentCI: "passed",
           recovery: { rejectedAttempts: [1], repaired: true },
           repair: { window: "under-observation", coverage: "unavailable" },
+          flow: { verification: 6_000, integration: 3_000 },
         },
         {
           ticket: "B",
           initialCI: "stale-revision",
           currentCI: "stale-revision",
           unfinishedAgeMs: null,
+        },
+        {
+          ticket: "C",
+          flow: { verification: 1_000, reviewWait: 1_000, integration: 8_000 },
         },
       ],
     });
@@ -238,6 +323,10 @@ test("effectiveness does not count non-success conclusions or an unmonitored dir
     closed,
     disabled: observation({ required: [] }),
     passed: observation({ checks: [{ ...check, status: "passed" }] }),
+    pending: observation({ checks: [{ ...check, status: "pending" }] }),
+    rerun: observation({
+      checks: [{ ...check, attempt: 2, status: "passed" }],
+    }),
     skipped: observation({ checks: [{ ...check, disposition: "skipped" }] }),
     unavailable: observation({
       available: false,
@@ -267,6 +356,8 @@ test("effectiveness does not count non-success conclusions or an unmonitored dir
           direct: landed,
           disabled: landed,
           passed: landed,
+          pending: landed,
+          rerun: landed,
           skipped: landed,
           unavailable: landed,
         },
@@ -287,18 +378,19 @@ test("effectiveness does not count non-success conclusions or an unmonitored dir
         {
           firstPassCI: {
             numerator: 1,
-            denominator: 1,
-            eligible: 6,
-            coverage: 1 / 6,
+            denominator: 3,
+            eligible: 8,
+            rate: 1 / 3,
+            coverage: 3 / 8,
           },
           outcomes: {
             closedUnmergedPRs: 1,
             mergedDeliveries: 0,
-            locallyAccepted: 6,
-            published: 5,
+            locallyAccepted: 8,
+            published: 7,
           },
           repair: {
-            mature: 6,
+            mature: 8,
             underObservation: 0,
             confirmed: null,
             coverage: "unavailable",
@@ -320,6 +412,8 @@ test("effectiveness does not count non-success conclusions or an unmonitored dir
         },
         { ticket: "disabled", currentCI: "no-ci" },
         { ticket: "passed", currentCI: "passed" },
+        { ticket: "pending", initialCI: "pending", currentCI: "pending" },
+        { ticket: "rerun", initialCI: "unavailable", currentCI: "passed" },
         { ticket: "skipped", currentCI: "skipped" },
         { ticket: "unavailable", currentCI: "unavailable" },
       ],
