@@ -7,7 +7,7 @@
 - Initial priority: P1
 - Effort: Large
 - Risk: high; the verifier controls exact-candidate acceptance evidence and failure recovery.
-- Depends on: an operator-approved verifier launcher and dependency policy. Blocks v1-ticket20.
+- Depends on: coordinator-owned integrity checks on the isolated checkout. Blocks v1-ticket20.
 - Planned at: `30a3d5f267894108beaf62960cd1143850a84ef1`, 2026-12-01.
 - Local path: `docs/feats/verifier-isolation/F047-isolate-native-verifier.md`
 
@@ -24,12 +24,51 @@ the executor for worker and reviewer threads. In a disposable repo, the schedule
 gate passed on the exact fixture commit after candidate code read both an inherited synthetic
 credential and a mode-0600 synthetic usage file during setup, the probe, and the check.
 
-Mount, PID, and network namespaces work inside an unprivileged user namespace in this orb.
-Installed rootless `runc` ran BusyBox from a disposable root filesystem and denied access to both
-synthetic inputs in a standalone probe. It did not run the native gate or its Bun dependencies.
-There is no local Docker socket. Systemd needed the orb's existing passwordless sudo to start a
-transient unit under a separate identity. Neither host capabilities nor launch permissions for
-the production coordinator are confirmed. Do not require passwordless sudo by default.
+The operator selected the coordinating thread's built-in Amp orb and approved a disposable
+rootless OCI prototype. It ran the native scheduled gate without sudo as uid 1000 on the same
+orb class. The prototype is not installed and does not change production execution.
+
+### Prototype evidence (2026-12-01)
+
+The fixture redirected only the native `verify()` process spawn after its persisted readiness
+signal. Rootless `runc` used a read-only Linux root filesystem, a fresh network namespace, a
+clean environment, and a disposable Git checkout of the submitted SHA. The fixture mounted
+its independent Git metadata read-only. It did not mount the coordinator's worktree or Git
+directory. The setup wrote a revision marker which both the probe and check verified.
+
+| Native path | Fixture candidate | Result |
+| ----------- | ----------------- | ------ |
+| Landing, full setup, version probe, named check | `24e2972ae4bd3bb6e4724b05401958c482ecae4a` | Both synthetic inputs denied; exact SHA passed. |
+| Landing, full setup, flat check | `87586ee400ac8bbb09ebe05fb8d6221ab302681a` | Both synthetic inputs denied; exact SHA passed. |
+| Full setup launch refusal | `d979348daa028bc2be000e003250b735ad353ae3` | Full gate failed without a host fallback. |
+| Named check timeout | `37588e8e804911eb16b55466ad4237c5e02795a7` | Full gate failed; detached child stopped writing. |
+| Coordinator crash and paused restart | `503e203638e9aa16db46ad1168a3c1b71dee815e` | Child survived the crash; native recovery stopped it and marked the gate interrupted. |
+| Check changes a tracked file inside OCI | `42230cfb59a2a4de2645577f4ad60ea3fc6e3af5` | Full gate incorrectly passed. The native integrity check examined the original worktree. |
+
+Killing bare `runc run` left a detached child writing. Wrapping `runc` in an outer PID namespace
+with `unshare --fork --kill-child` stopped the child when native recovery killed the saved
+process group. The fixture explicitly removed leftover OCI state; production must own that
+cleanup, as well as validate the isolated checkout before any new command or green result.
+
+### Toolchain and cache
+
+| Input | Verified public source or identity |
+| ----- | ---------------------------------- |
+| Base | Docker Official Image `debian:trixie-slim`, Linux amd64 manifest `sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d` |
+| Base layer | Docker Hub `library/debian` blob `sha256:40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861` |
+| Bash | Debian base package `5.2.37-2+b10`, reported `5.2.37(1)-release` |
+| Git | Debian `pool/main/g/git/git_2.47.3-0%2bdeb13u1_amd64.deb`; SHA-256 `3e35662fd5c46add561703e54031a1d8ad9df45811927689f0a51122b13be722` |
+| Bun | npm `@oven/bun-linux-x64@1.4.4`; verified published SHA-512 integrity; tarball SHA-256 `93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18` |
+| Amp CLI for repo tests | npm's locked `@ampcode/cli-linux-x64@0.0.1794542441-g4e0611`; binary SHA-256 `c2268db73802baa5e432feae3f2bfad79f902352c207f7b9ae371dbb1d91ee18` |
+| OCI runner | Prototype orb `runc 1.5.3`; operator's coordinating orb reported `1.5.2`. |
+
+Populated a disposable cache from `registry.npmjs.org` using Bun 1.4.4,
+`bun install --frozen-lockfile --ignore-scripts`, an empty home, and no coordinator credentials.
+The source `bun.lock` SHA-256 was
+`787fede9da2458f6c519dc316c3cca20c56a2b0e29a99e469543c796221f905f`.
+The offline full-check run got as far as the Bun suite with a fresh network namespace. Its
+first run exposed a missing `amp` on the verifier PATH; the pinned binary comes from the same
+public lockfile. Keep usage collection disabled regardless of the toolchain result.
 
 ## Approach
 
@@ -44,12 +83,11 @@ and dependency access it needs. The coordinator owns gate identity, logs, eviden
   and the retry path. Preserve their pinned commands, deadlines, and failure semantics.
 - Out: usage collection and retention, real credentials, production enablement, provisioning,
   deployment, shared infrastructure, and worker or reviewer placement changes.
-- Prerequisite: confirm the target host and a noninteractive launcher the coordinator is
-  authorized to use. For rootless `runc`, confirm the target supports user and mount namespaces
-  and supply an approved OCI root filesystem with the gate's pinned Bash, Git, Bun, and tools,
-  plus an approved dependency source (for example an offline cache). Confirm how timeout and
-  crash recovery will stop the whole verifier before it can write more output. No same-identity
-  fallback. Leave usage collection disabled until the integrated gate proves isolation.
+- Blocker: bind the isolated checkout's identity and post-command integrity to the real gate
+  result, not to the unchanged coordinator worktree. Reject the tracked-mutation control with
+  the existing evidence and failure semantics. Retire OCI state after timeout or restart.
+- No same-identity fallback. Leave usage collection disabled until the integrated gate proves
+  both isolation and exact-candidate integrity.
 
 ## Steps
 
