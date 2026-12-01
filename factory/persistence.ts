@@ -3094,13 +3094,25 @@ function saveEvent(db: Database, event: Event) {
   ).run(event.at, event.ticket, event.action, event.detail);
 }
 
-/** Record a diagnostic without creating or migrating storage. @throws On failed I/O. */
-export function recordExistingFactoryEvent(directory: string, event: Event) {
+/** Record a diagnostic, optionally suppressing unchanged detail for a subject prefix. @throws On failed I/O. */
+export function recordExistingFactoryEvent(
+  directory: string,
+  event: Event,
+  subjectPrefix?: string,
+) {
   if (hasRestoreHold(directory) || !existsSync(join(directory, "state.sqlite")))
     return;
   const db = database(directory, false);
   try {
-    saveEvent(db, event);
+    if (subjectPrefix === undefined) saveEvent(db, event);
+    else
+      db.query(
+        `INSERT INTO events (at, ticket, action, detail)
+        SELECT ?1, ?2, ?3, ?4 WHERE ?4 IS NOT (
+          SELECT detail FROM events WHERE action = ?3 AND substr(detail, 1, length(?5)) = ?5
+          ORDER BY id DESC LIMIT 1
+        )`,
+      ).run(event.at, event.ticket, event.action, event.detail, subjectPrefix);
   } finally {
     db.close();
   }
