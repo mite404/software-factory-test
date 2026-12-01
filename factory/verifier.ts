@@ -44,8 +44,8 @@ case "$1" in
           find -P "$path" -type d ! -perm -0700 -exec chmod u+rwx -- '{}' \\;
         fi
       done
-      cd ..
-      exec rm -rf -- "$2"
+      # Leave the ownership marker and its directory for the coordinator to retire.
+      exec find -P . -mindepth 1 -maxdepth 1 ! -name supervisor -exec rm -rf -- '{}' +
     fi
     exec rm -rf -- oci
     ;;

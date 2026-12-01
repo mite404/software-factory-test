@@ -15,6 +15,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -1499,6 +1500,7 @@ function verify(
   onSpawn?: (pid: number, timeoutMs: number) => void,
   log?: string,
   launcher?: string[],
+  returnOnTimeout = false,
 ) {
   return new Promise<{
     status: number | null;
@@ -1556,7 +1558,12 @@ function verify(
     }
     const timer = setTimeout(() => {
       timedOut = true;
-      stop(new Error(`Command timed out after ${timeout}ms`));
+      const deadline = new Error(`Command timed out after ${timeout}ms`);
+      stop(deadline);
+      if (returnOnTimeout) {
+        child.unref();
+        resolve({ status: null, stdout, stderr, error: deadline, timedOut });
+      }
     }, timeout);
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       output(chunk.slice(0, Math.max(0, 1024 * 1024 - stdout.length)));
@@ -1637,14 +1644,16 @@ type Verify = (
 ) => Promise<CommandResult>;
 
 const verifierPhaseTimeoutMs = 30_000;
+const retiredVerifierPrefix = "isolated-verifier-retired-";
+
+class VerifierPhaseTimeout extends Error {}
 
 function verifierDirectory(directory: string) {
   return join(directory, "isolated-verifier");
 }
 
-async function waitForVerifier(pid: number | undefined) {
-  if (pid === undefined) return;
-  const deadline = performance.now() + 10_000;
+async function waitForVerifier(pid: number, waitMs: number) {
+  const deadline = performance.now() + waitMs;
   while (processGroupAlive(pid)) {
     // The outer namespace's init remains in this group until its descendants die.
     // A zombie can keep the group present after the namespace has been destroyed.
@@ -1659,32 +1668,36 @@ async function waitForVerifier(pid: number | undefined) {
         return Number(group) === pid && !status?.startsWith("Z");
       })
     )
-      return;
-    if (performance.now() >= deadline)
-      throw new Error("Isolated verifier process group is still live");
+      return true;
+    if (performance.now() >= deadline) return false;
     await Bun.sleep(25);
   }
+  return true;
 }
 
-async function stopVerifier(session: string) {
+async function stopVerifier(session: string, waitMs = 0) {
   const marker = join(session, "supervisor");
-  if (!existsSync(marker)) return;
+  if (!existsSync(marker)) return true;
   const [savedPid, start] = readFileSync(marker, "utf8").split(" ");
   const pid = Number(savedPid);
   if (!validVerifierPid(pid) || !start)
     throw new Error("Invalid isolated verifier process identity");
   const boot = processStart(process.pid)?.split(":")[0];
   if (!boot || boot === start.split(":")[0]) {
-    if (processStart(pid) === start) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
-    await waitForVerifier(pid);
+    stopOwnedVerifierGroup(pid, start);
+    if (!(await waitForVerifier(pid, waitMs))) return false;
   }
   rmSync(marker);
+  return true;
+}
+
+function stopOwnedVerifierGroup(pid: number, start: string) {
+  if (processStart(pid) !== start) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
 }
 
 function recordVerifierSupervisor(session: string, pid: number) {
@@ -1700,13 +1713,12 @@ async function verifierPhase(
   session: string,
   phase: "stage" | "integrity" | "cleanup",
   args: string[],
-  track = true,
 ) {
   const result = await verify(
-    track ? session : join(session, ".."),
+    session,
     "",
     verifierPhaseTimeoutMs,
-    track ? (pid) => recordVerifierSupervisor(session, pid) : undefined,
+    (pid) => recordVerifierSupervisor(session, pid),
     undefined,
     [
       "/bin/bash",
@@ -1717,8 +1729,14 @@ async function verifierPhase(
       session,
       ...args,
     ],
+    true,
   );
-  if (track) await stopVerifier(session);
+  if (result.timedOut)
+    throw new VerifierPhaseTimeout(
+      `Isolated verifier ${phase}: ${gateLog(result)}`,
+    );
+  if (!(await stopVerifier(session)))
+    throw new Error(`Isolated verifier ${phase}: supervisor still live`);
   if (
     result.error ||
     (result.status !== 0 && !(phase === "integrity" && result.status === 2))
@@ -1729,17 +1747,33 @@ async function verifierPhase(
   return result.status === 0;
 }
 
-async function recoverVerifier(directory: string) {
+async function retireVerifier(directory: string) {
   const session = verifierDirectory(directory);
   if (!existsSync(session)) return;
-  await stopVerifier(session);
-  // Discard only after liveness is settled. A failed removal cannot occupy the active slot.
-  const retired = `${session}-retired-${randomUUID()}`;
+  if (!(await stopVerifier(session))) return;
+  const retired = join(directory, `${retiredVerifierPrefix}${randomUUID()}`);
+  renameSync(session, retired);
+  return retired;
+}
+
+async function cleanRetiredVerifier(retired: string) {
   try {
-    renameSync(session, retired);
-    await verifierPhase(retired, "cleanup", ["session"], false);
+    if (!(await stopVerifier(retired))) return;
+    await verifierPhase(retired, "cleanup", ["session"]);
+    rmdirSync(retired);
   } catch (error) {
-    return `Isolated verifier cleanup failed at ${existsSync(retired) ? retired : session}: ${String(error)}`;
+    return `Isolated verifier cleanup failed at ${retired}: ${String(error)}`;
+  }
+}
+
+async function finishVerifier(directory: string) {
+  try {
+    const retired = await retireVerifier(directory);
+    if (retired) return await cleanRetiredVerifier(retired);
+    if (existsSync(verifierDirectory(directory)))
+      return "Isolated verifier supervisor still live";
+  } catch (error) {
+    return `Isolated verifier retirement failed: ${String(error)}`;
   }
 }
 
@@ -1753,7 +1787,8 @@ async function settleVerifierCommand(
   result: CommandResult,
   cleanupFailed: (detail: string) => void,
 ): Promise<CommandResult> {
-  await stopVerifier(session);
+  if (!(await stopVerifier(session, 10_000)))
+    throw new Error("Isolated verifier process group is still live");
   if (!existsSync(join(session, "container.pid"))) {
     return {
       ...result,
@@ -1805,6 +1840,7 @@ async function withVerifier<T extends CommandResult>(
   }
   let result: T;
   let cleanup: string | undefined;
+  let phaseExpired = false;
   try {
     const cache = process.env.FACTORY_VERIFIER_CACHE;
     let staged = false;
@@ -1868,11 +1904,12 @@ async function withVerifier<T extends CommandResult>(
         return settled;
       } catch (error) {
         unavailable = true;
+        phaseExpired = error instanceof VerifierPhaseTimeout;
         return refused(error);
       }
     });
   } finally {
-    cleanup = await recoverVerifier(directory);
+    if (!phaseExpired) cleanup = await finishVerifier(directory);
     if (cleanup) cleanupFailed(cleanup);
   }
   return cleanup
@@ -4192,8 +4229,20 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       retireInterruptedGates();
       retireInterruptedFullGates();
       async function recoverInterruptedVerifier() {
-        const failure = await recoverVerifier(directory);
-        if (failure) event("factory", "verifier-cleanup-failed", failure);
+        await retireVerifier(directory).catch((error: unknown) => {
+          event("factory", "verifier-retirement-failed", String(error));
+        });
+        const entries = await readdir(directory, { withFileTypes: true });
+        for (const entry of entries.filter(
+          (item) =>
+            item.isDirectory() &&
+            /^isolated-verifier-retired-[\da-f-]{36}$/.test(item.name),
+        )) {
+          const failure = await cleanRetiredVerifier(
+            join(directory, entry.name),
+          );
+          if (failure) event("factory", "verifier-cleanup-failed", failure);
+        }
       }
       function retireInterruptedFullGates() {
         for (const [ticket, run] of Object.entries(state.runs)) {

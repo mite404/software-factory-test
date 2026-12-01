@@ -7191,13 +7191,15 @@ function stallVerifierPhase(mode: IsolatedGateMode, argv: string[]) {
 function stubVerifierProcesses(mode: IsolatedGateMode, session: string) {
   const realSpawn = childProcess.spawn;
   let stalled = false;
+  let injected = false;
   const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(
     new Proxy(realSpawn, {
       apply(target, receiver, args) {
         const [file, argv, options] = args;
         if (file !== "/bin/bash" || !Array.isArray(argv))
           return Reflect.apply(target, receiver, args);
-        if (stallVerifierPhase(mode, argv)) {
+        if (!injected && stallVerifierPhase(mode, argv)) {
+          injected = true;
           stalled = true;
           return realSpawn(
             file,
@@ -7247,12 +7249,96 @@ async function assertVerifierCleanupRecovery(
       ({ action }) => action === "verifier-cleanup-failed",
     );
   await mkdir(session);
+  const { kill, signals } = holdVerifierKill();
+  let pid: number | undefined;
+  let retired: string | undefined;
+  try {
+    await fixture.factory(() => 300_000).tick("pause");
+    expect(failures()).toHaveLength(1);
+    const entries = await readdir(directory);
+    expect(entries).not.toContain("isolated-verifier");
+    retired = entries.find((name) =>
+      name.startsWith("isolated-verifier-retired-"),
+    );
+    if (!retired) throw new Error("Missing retired cleanup session");
+    const marker = join(directory, retired, "supervisor");
+    const owner = await readFile(marker, "utf8");
+    pid = Number(owner.split(" ")[0]);
+    expect(kill(-pid, 0)).toBe(true);
+    await fixture.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+    expect(await readdir(directory)).not.toContain("isolated-verifier");
+  } finally {
+    signals.mockRestore();
+    if (pid) {
+      kill(-pid, "SIGKILL");
+      await waitForGateExit(pid);
+    }
+  }
   await fixture.factory(() => 300_000).tick("pause");
-  expect(failures()).toHaveLength(1);
-  expect((await readdir(directory)).includes("isolated-verifier")).toBe(false);
-  await fixture.factory(() => 300_000).tick("pause");
+  expect(await readdir(directory)).not.toContain(retired);
   expect(failures()).toHaveLength(1);
 }
+
+function holdVerifierKill() {
+  const kill = process.kill.bind(process);
+  const signals = spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (signal === "SIGKILL") return true;
+    return kill(pid, signal);
+  });
+  return { kill, signals };
+}
+
+test("isolated phase deadline settles before close and retains the active supervisor", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { engine, f, session, rootfs, revision, due } =
+    await isolatedGateFixture("stage");
+  const restore = stubVerifierProcesses("stage", session);
+  const { kill, signals } = holdVerifierKill();
+  const previous = process.env.FACTORY_VERIFIER_ROOTFS;
+  process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+  due();
+  const checking = engine.tick("reconcile");
+  try {
+    const state = await Promise.race([
+      checking,
+      Bun.sleep(1500).then(() => null),
+    ]);
+    if (!state) throw new Error("Phase deadline waited for child close");
+    assertIsolatedGateProof(engine.directory, revision, "stage", state);
+    const marker = join(session, "supervisor");
+    const owner = await readFile(marker, "utf8");
+    await f.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+  } finally {
+    const owner = await readFile(join(session, "supervisor"), "utf8").catch(
+      () => "",
+    );
+    if (owner) {
+      const pid = Number(owner.split(" ")[0]);
+      kill(-pid, "SIGKILL");
+      await waitForGateExit(pid);
+    }
+    await checking;
+    signals.mockRestore();
+    restore();
+    if (previous === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+    else process.env.FACTORY_VERIFIER_ROOTFS = previous;
+  }
+  await f.factory(() => 300_000).tick("pause");
+  expect(await readdir(engine.directory)).not.toContain("isolated-verifier");
+});
+
+test("isolated verifier restart finds retirement before cleanup launch", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { f, session, engine } = await isolatedGateFixture("restart cleanup");
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  await mkdir(join(retired, "checkout"), { recursive: true });
+  await f.factory(() => 300_000).tick("pause");
+  expect(await readdir(engine.directory)).not.toContain(
+    retired.split("/").at(-1)!,
+  );
+});
 
 function assertIsolatedGateProof(
   directory: string,
@@ -7299,7 +7385,7 @@ test.each(isolatedGateModes)(
       );
       expect(
         (await readdir(engine.directory)).includes("isolated-verifier"),
-      ).toBe(false);
+      ).toBe(["stage", "integrity"].includes(mode));
     } finally {
       restoreProcesses();
       if (saved === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;

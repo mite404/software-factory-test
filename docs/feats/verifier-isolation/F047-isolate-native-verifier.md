@@ -54,10 +54,14 @@ evidence makes the gate unavailable, even for a timed-out advisory probe or chec
 after confirmed startup retains the configured required or advisory policy.
 
 Coordinator helpers for staging, integrity checks, and cleanup each have a 30-second deadline.
-Cleanup restores access to disposable directories without following symlinks. After process
-liveness is settled, the coordinator retires the session before deleting it. Failed removal
-records `verifier-cleanup-failed` with the path for inspection and makes that gate unavailable;
-a retired directory never occupies the next verifier's active slot. Usage remains disabled.
+A phase deadline returns unavailable without waiting for child close. The supervisor marker
+remains, and reconciliation does not reuse or remove the session until liveness is settled.
+Cleanup restores access without following symlinks. Retirement moves the session out of the
+active slot before removal. A restarted coordinator finds retired sessions, checks any saved
+cleanup supervisor, and resumes deletion only when it is safe. Cleanup preserves its own marker
+until the coordinator confirms the supervisor stopped. Failed removal records
+`verifier-cleanup-failed` with the path and makes the affected gate unavailable. Usage remains
+disabled.
 
 ### Prototype evidence (2026-12-01)
 
