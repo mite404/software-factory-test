@@ -7418,25 +7418,30 @@ test("isolated verifier records an unchanged retired cleanup failure only once",
 });
 
 function cleanupBookkeeping() {
-  let tail = Promise.resolve();
-  const counts = { requested: 0, closed: 0 };
+  const externalPid = 4242;
+  let owner: number | undefined;
+  const counts = { requested: 0, closed: 0, rejectedBy: 0 };
   const hold = Promise.withResolvers<void>();
   let holdRequest = 0;
   const open = (): Bookkeeping => {
-    const released = Promise.withResolvers<void>();
     let request = 0;
     return {
       ...openStore(),
       async init() {
         request = ++counts.requested;
-        const before = tail;
-        tail = released.promise;
-        await before;
+        if (owner !== undefined) {
+          counts.rejectedBy = owner;
+          throw new Error(`store lock held by pid ${owner}`);
+        }
+        owner = request;
       },
       async close() {
-        if (request === holdRequest && request !== 0) await hold.promise;
+        if (owner !== request) return;
+        if (request === holdRequest) {
+          await hold.promise;
+          owner = externalPid;
+        } else owner = undefined;
         counts.closed++;
-        released.resolve();
       },
     };
   };
@@ -7446,7 +7451,11 @@ function cleanupBookkeeping() {
     holdCurrent: () => {
       if (!holdRequest) holdRequest = counts.requested;
     },
-    release: () => hold.resolve(),
+    releaseForeground: () => hold.resolve(),
+    releaseExternal: () => {
+      if (owner === externalPid) owner = undefined;
+    },
+    externalPid,
   };
 }
 
@@ -7484,12 +7493,14 @@ test.each(["invalid supervisor", "missing flock"] as const)(
     due();
     const gate = engine.tick("reconcile");
     try {
+      const { counts, externalPid } = bookkeeping;
       await waitForCondition(
-        () =>
-          (foreground > 0 && bookkeeping.counts.requested > foreground) ||
-          failures().length > 0,
+        () => foreground > 0 && counts.rejectedBy === foreground,
       );
       expect(failures()).toHaveLength(0);
+      expect(
+        spawnSync("/usr/bin/flock", ["-n", retired, "/bin/true"]).status,
+      ).toBe(0);
       await waitForCondition(
         () =>
           factoryEvidence(engine.directory, "A")?.some(
@@ -7499,9 +7510,13 @@ test.each(["invalid supervisor", "missing flock"] as const)(
               item.outcome === "gate-passed",
           ) === true,
       );
-      bookkeeping.release();
+      bookkeeping.releaseForeground();
       await gate;
-      await waitForCondition(() => bookkeeping.counts.closed > foreground);
+      await waitForCondition(() => counts.rejectedBy === externalPid);
+      expect(failures()).toHaveLength(0);
+      const beforeWrite = counts.closed;
+      bookkeeping.releaseExternal();
+      await waitForCondition(() => counts.closed > beforeWrite);
       expect(failures()).toHaveLength(1);
       expect(failures()[0]?.detail).toContain(
         failure === "missing flock"
@@ -7516,8 +7531,9 @@ test.each(["invalid supervisor", "missing flock"] as const)(
       );
       expect(failures()).toHaveLength(1);
     } finally {
-      bookkeeping.release();
+      bookkeeping.releaseForeground();
       await gate;
+      bookkeeping.releaseExternal();
       spawnSpy.mockRestore();
     }
   },

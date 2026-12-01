@@ -3520,6 +3520,7 @@ export function createFactory(
     "factory",
   );
   const watched = new Set<ThreadID>();
+  const recoveringVerifiers = new Set<string>();
   let pending = Promise.resolve<unknown>(undefined);
 
   async function assertOperational(inspecting = false) {
@@ -3632,14 +3633,37 @@ export function createFactory(
   }
 
   async function recoverAndReportRetiredVerifier(retired: string) {
-    const failure = await recoverRetiredVerifier(retired);
-    if (!failure) return;
-    // Do not hold either lock during the other operation. Only the diagnostic write
-    // joins the foreground's bookkeeping lock, after releasing retired ownership.
+    if (recoveringVerifiers.has(retired)) return;
+    recoveringVerifiers.add(retired);
+    try {
+      const failure = await recoverRetiredVerifier(retired);
+      if (!failure) return;
+      // Retired ownership has been released. Retry the write, not the cleanup.
+      while (!(await tryRecordRetiredFailure(failure))) await Bun.sleep(1_000);
+    } finally {
+      recoveringVerifiers.delete(retired);
+    }
+  }
+
+  async function tryRecordRetiredFailure(failure: {
+    detail: string;
+    prefix: string;
+  }) {
     const store = openStore(join(directory, "bookkeeping"));
     try {
-      await store.init();
+      try {
+        await store.init();
+      } catch (error) {
+        // Poteto rejects immediately when a live process holds bookkeeping.
+        if (
+          error instanceof Error &&
+          error.message.startsWith("store lock held by pid ")
+        )
+          return false;
+        throw error;
+      }
       verifierCleanupFailed("factory")(failure.detail, failure.prefix);
+      return true;
     } finally {
       await store.close();
     }

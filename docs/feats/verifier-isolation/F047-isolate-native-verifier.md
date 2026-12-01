@@ -64,7 +64,9 @@ restart, the lock is released but the saved cleanup supervisor remains; recovery
 liveness before starting another cleanup. Failed removal makes the affected gate unavailable.
 The coordinator records `verifier-cleanup-failed` once for each unchanged failure on a retired
 session, including a missing `flock` executable. Only the diagnostic write takes the bookkeeping
-lock after recovery releases the retired directory lock. Usage remains disabled.
+lock after recovery releases the retired directory lock. If bookkeeping is busy, the coordinator
+retries the write in the background without rerunning cleanup or holding up the gate. Usage
+remains disabled.
 
 ### Prototype evidence (2026-12-01)
 
