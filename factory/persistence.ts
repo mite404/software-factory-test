@@ -30,6 +30,11 @@ import {
 import { validReview, type Review } from "./review";
 import { validExecutor, type Executor } from "./executor";
 import { validDeliveryIntent, type DeliveryIntent } from "./delivery";
+import {
+  ciStatus,
+  validPublication,
+  type Publication,
+} from "./remote-monitoring";
 import { greenMergeCheck, validMergeCheck } from "./github";
 import type { Actor, pipelineSteps } from "./pipeline";
 import type { Check } from "./config";
@@ -60,6 +65,7 @@ export type MergeRecord = {
   evidence?: {
     head: string;
     checks: Record<string, unknown>[];
+    monitoredRepository?: string;
     exception?: { decision: string; reason: string };
   };
 };
@@ -1056,6 +1062,7 @@ export const stages = [
     actor: runLifecycle.uncertain.actor,
     status: "blocked",
   },
+  { id: "published", actor: "foreman", status: "unknown" },
   { id: "accepted", actor: "foreman", status: "accepted" },
   { id: "merged", actor: null, status: "accepted" },
 ] as const satisfies readonly {
@@ -1093,10 +1100,53 @@ function runningStage(run: Extract<Run, { kind: "running" }>): StageStep {
   return postBuildStage(run);
 }
 
-/** Whether a run can satisfy an acceptance dependency. Landing proof alone never qualifies. */
-export function fullyVerified(run: Run | undefined): boolean {
+function remoteProof(
+  run: Extract<Run, { kind: "done" }>,
+  publication: Publication,
+) {
+  const { ci, review } = publication;
+  const merge = run.merge;
+  if (merge?.evidence?.monitoredRepository === publication.repository)
+    return (
+      merge.pr === review?.pr &&
+      merge.evidence.head === publication.revision &&
+      !merge.evidence.exception
+    );
+  return ciStatus(ci) === "passed" && activeReviewClear(review);
+}
+
+function activeReviewClear(review: Publication["review"]) {
   return (
-    run?.kind === "done" && (!run.fullGate || run.fullGate.status === "passed")
+    !review ||
+    (review.available &&
+      review.coverage.status === "watching" &&
+      review.finding === null)
+  );
+}
+
+function awaitingRemoteProof(run: Run, publication?: Publication) {
+  return (
+    publication &&
+    !publication.pending &&
+    fullyVerified(run) &&
+    !fullyVerified(run, publication)
+  );
+}
+
+/** Check exact local acceptance and any required remote proof. */
+export function fullyVerified(
+  run: Run | undefined,
+  publication?: Publication,
+): boolean {
+  return (
+    run?.kind === "done" &&
+    (!run.fullGate || run.fullGate.status === "passed") &&
+    (!publication ||
+      (!publication.pending &&
+        publication.revision === run.revision &&
+        publication.attempt === run.attempt &&
+        publication.worker === run.thread &&
+        remoteProof(run, publication)))
   );
 }
 
@@ -1158,9 +1208,15 @@ function stageOf(run: Run): StageStep {
  * @returns `actor` null means nobody; `since` is null for runs saved before stages were stamped.
  * `kind` is the run's saved kind and `stopName` the declared stop that holds it, both table keys.
  */
-export function runStage(run: Run | undefined, intake?: Task["intake"]) {
+export function runStage(
+  run: Run | undefined,
+  intake?: Task["intake"],
+  publication?: Publication,
+) {
   const [stage, step] = run
-    ? stageOf(run)
+    ? awaitingRemoteProof(run, publication)
+      ? (["published", "merge"] satisfies StageStep)
+      : stageOf(run)
     : [intake === "planned" ? ("planned" as const) : ("queued" as const), null];
   const declared = stages.find((entry) => entry.id === stage)!;
   const held = run?.incident ? heldBy(run) : undefined;
@@ -1271,6 +1327,8 @@ export type State = {
   enabled: boolean;
   owner?: ThreadID;
   runs: Record<string, Run>;
+  /** Last confirmed remote publication per ticket. Its event history retains earlier revisions. */
+  publications?: Record<string, Publication>;
   /** Ticket files the last sync could not read, each with a content-free reason. */
   skippedTickets?: SkippedTicket[];
   foreman?: {
@@ -2096,6 +2154,25 @@ function validMergeChecks(checks: Record<string, unknown>[]) {
   return new Set(ids).size === ids.length;
 }
 
+function validMonitoredRepository(evidence: Record<string, unknown>) {
+  const { monitoredRepository, exception } = evidence;
+  return (
+    monitoredRepository === undefined ||
+    (typeof monitoredRepository === "string" &&
+      /^[\w-]+\/[\w.-]+$/.test(monitoredRepository) &&
+      exception === undefined)
+  );
+}
+
+function validMergeOutcome(
+  checks: Record<string, unknown>[],
+  exception: unknown,
+) {
+  return exception === undefined
+    ? checks.length > 0 && checks.every(greenMergeCheck)
+    : validMergeException(exception);
+}
+
 function validMergeEvidence(value: unknown) {
   if (value === undefined) return true;
   const evidence = record(value);
@@ -2105,11 +2182,10 @@ function validMergeEvidence(value: unknown) {
     Array.isArray(evidence.checks) &&
     validMergeChecks(evidence.checks) &&
     Object.keys(evidence).every((key) =>
-      ["head", "checks", "exception"].includes(key),
+      ["head", "checks", "exception", "monitoredRepository"].includes(key),
     ) &&
-    (evidence.exception === undefined
-      ? evidence.checks.length > 0 && evidence.checks.every(greenMergeCheck)
-      : validMergeException(evidence.exception))
+    validMonitoredRepository(evidence) &&
+    validMergeOutcome(evidence.checks, evidence.exception)
   );
 }
 
@@ -2692,6 +2768,17 @@ function validObservers(foreman: Record<string, unknown>) {
   );
 }
 
+function validatePublications(value: unknown, runs: Record<string, unknown>) {
+  if (value === undefined) return;
+  if (
+    !Object.entries(record(value)).every(
+      ([id, publication]) =>
+        Object.hasOwn(runs, id) && validPublication(publication),
+    )
+  )
+    throw new Error("Invalid factory publication");
+}
+
 function stateRecord(value: unknown): State {
   const state = record(value);
   if (
@@ -2702,6 +2789,8 @@ function stateRecord(value: unknown): State {
   validateForeman(state.foreman, state.runs);
   validateMonitor(state.monitor);
   validateAutomations(state.automations);
+  const runs = record(state.runs);
+  validatePublications(state.publications, runs);
   if (
     state.skippedTickets !== undefined &&
     (!Array.isArray(state.skippedTickets) ||
@@ -2714,8 +2803,7 @@ function stateRecord(value: unknown): State {
       ))
   )
     throw new Error("Invalid factory skipped tickets");
-  for (const [id, value] of Object.entries(record(state.runs)))
-    validateRun(id, value);
+  for (const [id, value] of Object.entries(runs)) validateRun(id, value);
   return value as State;
 }
 
@@ -2855,6 +2943,19 @@ function saveSkipped(db: Database, skipped: SkippedTicket[]) {
   );
 }
 
+function readPublications(db: Database) {
+  const table = db
+    .query(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'publications'",
+    )
+    .get();
+  if (!table) return {};
+  const row = db
+    .query<{ data: string }, []>("SELECT data FROM publications WHERE id = 1")
+    .get();
+  return row ? { publications: JSON.parse(row.data) as unknown } : {};
+}
+
 function readState(db: Database): State {
   const coordinator = db
     .query<{ enabled: number; owner: ThreadID | null }, []>(
@@ -2895,6 +2996,7 @@ function readState(db: Database): State {
     enabled: coordinator.enabled === 1,
     ...(coordinator.owner === null ? {} : { owner: coordinator.owner }),
     runs,
+    ...readPublications(db),
     ...(skipped ? { skippedTickets: skipped } : {}),
     ...(monitor ? { monitor: JSON.parse(monitor.data) } : {}),
     ...(foreman ? { foreman: JSON.parse(foreman.data) } : {}),
@@ -2968,6 +3070,14 @@ function saveState(db: Database, state: State) {
   }
   if (state.skippedTickets) saveSkipped(db, state.skippedTickets);
   if (state.automations) saveAutomations(db, state.automations);
+  if (state.publications) {
+    db.run(
+      "CREATE TABLE IF NOT EXISTS publications (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)",
+    );
+    db.query(
+      "INSERT OR REPLACE INTO publications (id, data) VALUES (1, ?)",
+    ).run(JSON.stringify(state.publications));
+  }
   if (state.monitor) {
     db.run(
       "CREATE TABLE IF NOT EXISTS monitor (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)",
@@ -3578,7 +3688,10 @@ export function openPersistence(
           const state = readState(db);
           if (
             !task.after.every((dependency) =>
-              fullyVerified(state.runs[dependency]),
+              fullyVerified(
+                state.runs[dependency],
+                state.publications?.[dependency],
+              ),
             )
           )
             throw new Error("Admission requires accepted prerequisites");

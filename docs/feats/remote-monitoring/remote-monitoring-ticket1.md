@@ -9,7 +9,8 @@
 - Depends on: F12 capabilities, F15 scheduled gates, and serialized native integration.
 - Planned at: `e0ceef3f29e5884c0700be855edb9f28084966a4`, 2026-11-13.
 - Local path: `docs/feats/remote-monitoring/remote-monitoring-ticket1.md`
-- Backlog: F18. Local-only ticket; real publication remains unauthorized.
+- Backlog: F18. Production publication remains unauthorized. The operator approved an isolated
+  trial in `mite404/test` and removed live comment delivery from acceptance.
 
 ## Why this matters
 
@@ -35,7 +36,8 @@ after ambiguous registration and events, then return actionable failures to the 
 - In: exact-revision repair routing and public status that distinguishes unavailable monitoring.
 - Out: worker-side hooks, polling agents, new hosting, remote provisioning, or permission changes.
 - Allowed edits: `factory/` and the definition schema paths accepted by F12.
-- Implement and test with disposable remotes; no real push, PR creation, or subscription is granted.
+- Use disposable remotes for integration tests. Live permission covers only the isolated trial,
+  not production publication or monitoring.
 
 ## Steps
 
@@ -57,6 +59,41 @@ after ambiguous registration and events, then return actionable failures to the 
 - Duplicate and reorder events and check attempts; stale success cannot approve a newer repair.
 - Keep repository CI credential-free and retain the unchanged local-only execution path.
 - Run full gates and required cold review on the exact integration candidate.
+
+### Disposable PR trial
+
+The Amp CI subscription delivered the exact-head event for [trial PR #4][trial-pr]. The GitHub
+reader matched the successful check attempt in [run 46511769224][trial-run]. The PR subscription
+delivered a ready-for-review event. It did not record delivery of the top-level test comments.
+Live comment delivery and a Desktop notification are not acceptance requirements.
+
+The isolated candidate plugin recorded PR #4 using the existing Amp GitHub connection. After
+reloading the plugin, native reconciliation reopened the same SQLite state and retained check
+`142176697011`, attempt 1, and PR watch `ddf61876-f19b-4db5-9a14-ce43d8578346`. SQLite showed one
+publication confirmation and one monitoring update. Amp listed one PR watch and no replacement
+CI watch. The coordinator remained disabled for dispatch throughout.
+
+In a second isolated database, the plugin saw an injected PR-watch registration failure after
+confirming the same publication. It recorded coverage as unavailable. After plugin reload with
+the fault removed, reconciliation found the existing watch through Amp and retained the original
+publication and CI check. The fixture denied subscription writes in both phases.
+
+These trials did not restart the orb or cause a real GitHub registration failure. Formal owner
+review and same-worker repair are exercised locally. The PR author could not request changes on
+their own PR, so live review-to-repair was not exercised.
+
+[trial-pr]: https://github.com/mite404/test/pull/4
+[trial-run]: https://github.com/mite404/test/actions/runs/46511769224
+
+### Cold-review fixes
+
+The candidate binds publication and merge evidence to the configured GitHub repository and exact
+PR head. A merged PR uses terminal CI and review evidence instead of requiring a live watch.
+Handoff retains terminal proof. Connected reconciliation refreshes open publication evidence
+before dispatching dependents and retries a blocked setup by ID without resuming a paused watch.
+
+Acceptance still requires a clean cold review of the final candidate. The disposable trial
+above records which restart paths ran against the real Amp connection.
 
 ## Why this approach?
 

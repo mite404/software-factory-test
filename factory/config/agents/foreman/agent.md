@@ -152,6 +152,10 @@ review feedback, or an answer to a question. Find its current stage and continue
    [AGENTS.md](../../../../AGENTS.md) requires. Put it on an integration branch from `main`, run the
    full local gate on the branch head, and open a pull request. Merge with a merge commit only when
    every check on the pull request's exact head has succeeded. Never push to `main` directly.
+   When remote monitoring is installed, call `prepare-publication` before the authorized push
+   with the ticket, branch, exact accepted revision and `expectPr: true`. After PR creation, call
+   `record-publication` with the same identity and PR number. If interrupted, inspect the existing
+   branch and PR before recording them; do not repeat a push or PR creation to recover monitoring.
    After the merge, fetch the root checkout's configured upstream and call `record-merge` with
    the accepted ticket ID, integer `pr` number, and full merge `commit` hash. Do not pass a URL.
    Recording verifies the merged PR, merge parents and complete set of checks on the exact PR head.

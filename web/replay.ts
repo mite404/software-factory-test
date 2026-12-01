@@ -259,6 +259,7 @@ export const FRAMES: Frame[] = [
     kind: "parked",
     stopName: "repair",
   },
+  { ticket: 3, stage: "published", actor: "foreman", kind: "done" },
   { ticket: 3, activity: "working", crowd: true, ...BUILDING },
   { ticket: 3, activity: "working", repair: true, ...BUILDING },
   {
@@ -342,6 +343,7 @@ const STEP: Partial<Record<Frame["stage"], number>> = {
   reviewing: 5,
   escalated: 5,
   parked: 5,
+  published: 6,
 };
 
 const STOPPED_AT = "2026-11-14T01:47:42.000Z";

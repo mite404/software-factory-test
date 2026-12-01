@@ -28,6 +28,7 @@ import {
   type Run,
 } from "./persistence";
 import { pipelineSteps } from "./pipeline";
+import { ciStatus, type Publication } from "./remote-monitoring";
 
 export type DashboardEvent = {
   id: number;
@@ -794,10 +795,15 @@ function projectChecks(run: Run | undefined) {
 
 // Only the stage's own curated fields: no reasons, briefs, report paths or thread content. The
 // kind and stop name are keys of the declared table, so the page can place a run on its drawing.
-function projectStage(run: Run | undefined, intake: Task["intake"]) {
+function projectStage(
+  run: Run | undefined,
+  intake: Task["intake"],
+  publication?: Publication,
+) {
   const { stage, actor, step, kind, stopName, since, clearsAt } = runStage(
     run,
     intake,
+    publication,
   );
   const work = runCheckpoint(run);
   return {
@@ -827,12 +833,13 @@ function projectTask(
   observed: DashboardSnapshot["tasks"][number] | undefined,
   fresh: boolean,
   repository: string | null,
+  publication?: Publication,
 ) {
   const row = durableTask(id, steps, run);
   const review = reviewFor(id, run);
   const workerThread = row.thread;
   // The declared status of the run's stage; only runs still in flight take a live activity.
-  const declared = runStage(run, intake).status;
+  const declared = runStage(run, intake, publication).status;
   const open = declared === "unknown" && delivered(run, review);
   const pending = declared !== "accepted";
   let gate = null;
@@ -858,7 +865,7 @@ function projectTask(
   return {
     ...row,
     workerThread,
-    ...projectStage(run, intake),
+    ...projectStage(run, intake, publication),
     ...projectRunLinks(id, run),
     merge: projectMerge(run, repository),
     checks: projectChecks(run),
@@ -868,6 +875,33 @@ function projectTask(
       gate,
       review: reviewEvidence,
     },
+  };
+}
+
+function projectPublication(
+  row: ReturnType<typeof projectTask>,
+  run: Run | undefined,
+  publication?: Publication,
+) {
+  if (!publication) return row;
+  const verified = fullyVerified(run, publication);
+  return {
+    ...row,
+    publication: {
+      status: publication.pending ? "pending" : "published",
+      revision: publication.revision,
+      ci: ciStatus(publication.ci),
+      ciCoverage: publication.ci.coverage.status,
+      reviewAvailable: publication.review?.available ?? null,
+      repairHold: publication.repairHold ?? null,
+      review: publication.review?.coverage.status ?? null,
+      fullyVerified: verified,
+    },
+    ...(!verified && {
+      acceptedAt: null,
+      summary: null,
+      evidence: { ...row.evidence, acceptance: null },
+    }),
   };
 }
 
@@ -1094,6 +1128,7 @@ export function startDashboard({
           const run = Object.hasOwn(state.runs, id)
             ? state.runs[id]
             : undefined;
+          const publication = state.publications?.[id];
           const row = projectTask(
             id,
             steps.get(id) ?? [],
@@ -1102,9 +1137,10 @@ export function startDashboard({
             observed.get(id),
             fresh,
             repository,
+            publication,
           );
           return {
-            ...row,
+            ...projectPublication(row, run, publication),
             outcome: ticket?.outcome ?? null,
             rejections: rejections.get(id) ?? [],
             stall: projectStall(run, nudges.get(id) ?? 0),
@@ -1115,8 +1151,10 @@ export function startDashboard({
         const counts = {
           planned: tasks.filter((task) => task.stage === "planned").length,
           queued: tasks.filter((task) => task.stage === "queued").length,
-          accepted: tasks.filter((task) =>
-            ["accepted", "merged"].includes(task.stage),
+          accepted: tasks.filter(
+            (task) =>
+              ["accepted", "merged"].includes(task.stage) &&
+              (!("publication" in task) || task.publication.fullyVerified),
           ).length,
         };
         return Response.json(
