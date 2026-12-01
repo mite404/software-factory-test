@@ -2164,6 +2164,46 @@ new freshness event.
 Check attempt references and evidence digests let a reviewer trace results to recorded decisions.
 The report does not expose diagnostic text, filesystem paths, or coordinator identity.
 
+## Amp usage observations
+
+The owning Foreman can call `collect-usage` with one exact `thread` ID. Each request needs an
+explicit human confirmation. There is no scheduled collector, workspace scan, or child traversal.
+An optional `usageParent` names a known native parent for a separately approved child. Amp does
+not supply child membership in this response; the confirmed link is operator attribution.
+
+In an isolated, trusted Foreman service, provision `FACTORY_AMP_USAGE_ACCESS_TOKEN` as a secret
+containing a current Amp M2M access token scoped to `amp.api:threads.meta:read`. Do not give it to
+workers or put it in factory config, tool input, or an unisolated shared runtime. The collector
+uses the standard `ampcode.com` API host; custom-domain workspaces are not supported by this
+adapter. Without a token, collection is disabled. A token grants API access, not permission to
+collect an arbitrary account's usage.
+
+The [Amp External API](https://ampcode.com/api/external) endpoint is
+`GET /api/v2/threads/{threadID}/usage`. Its lifetime `usage` is Amp-reported USD, not an invoice.
+It includes orb, tool, and model costs but excludes child threads. The included breakdowns are
+retained for inspection, never added to the total. Amp documents 90-day thread retention, or 180
+days in Enterprise workspaces, measured from thread creation. A 404 can mean a missing thread or
+unavailable usage, including expiry; it does not prove either. The private SQLite store keeps the
+first observation for each source, thread and UTC instant, including unavailable results. A later
+failed collection does not remove prior successful observations.
+
+`usage-report` takes `usageStart` and `usageEnd` as UTC timestamps with milliseconds. It reports
+each thread once, using the difference between the outermost successful observations inside the
+requested bounds. Only exact matches at both ends give complete coverage. A single sample, a
+decreasing counter, or no sample yields no delta. The aggregate sums only covered intervals; it
+is partial when any known native or previously observed thread lacks exact boundaries. It cannot
+claim coverage for unknown threads. Provider breakdowns are lifetime observations, not additional
+period spending. Report reads neither collect usage nor change the database.
+
+The private report retains blocked work and known retry threads even without a delivery. Ticket
+state is the state at report time. Lifetime usage cannot split same-thread work among attempts.
+Shared Foreman and observer overhead stays unallocated. Unmatched or conflicting attribution stays
+unassigned. The experimental BYOK estimate has its own column and is never added to Amp usage.
+Zero at a sample can mean Amp did not expose a provider estimate, so such intervals do not supply a
+BYOK delta. Subscription connections, unsupported providers and older eligible requests may lack
+estimates; even a positive estimate is not a complete provider bill. Usage reports stay out of the
+public effectiveness API. Tests use fixtures; live access has not been verified.
+
 ## Checks
 
 ```sh

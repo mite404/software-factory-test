@@ -26,12 +26,167 @@ import {
   publicSummary,
   runStage,
   stages,
+  retainUsage,
+  readUsageReport,
   type Run,
   type State,
 } from "./persistence";
+import { parseThreadUsage, usagePeriod } from "./usage";
 
 const roots: string[] = [];
 const queue = [{ id: "A", brief: "Repair value", after: [] }];
+
+test("usage reports count observed thread deltas once and keep missing coverage visible", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "factory-usage-"));
+  roots.push(directory);
+  const owner = "T-owner";
+  const storage = openPersistence(directory, queue);
+  storage.commit(
+    {
+      enabled: false,
+      owner,
+      runs: { A: { kind: "blocked", thread: "T-worker", reason: "fixture" } },
+      foreman: {
+        notes: [],
+        handoffs: [],
+        children: {
+          "T-retry": { ticket: "A", role: "worker" },
+          "T-expired": { ticket: "A", role: "reviewer" },
+        },
+      },
+    },
+    "factory",
+    "fixture",
+    "Ready",
+  );
+  storage.close();
+  const start = "2026-10-01T00:00:00.000Z";
+  const inside = "2026-10-02T00:00:00.000Z";
+  const end = "2026-10-03T00:00:00.000Z";
+  const sample = (
+    thread: `T-${string}`,
+    at: string,
+    usage: number,
+    estimate = 0,
+    parent: `T-${string}` | null = null,
+  ) => ({
+    thread,
+    at,
+    parent,
+    result: {
+      kind: "observed" as const,
+      usage: parseThreadUsage(thread, {
+        threadID: thread,
+        subThreadIDs: [],
+        usage,
+        orbUsage: 1,
+        toolUsage: 0.5,
+        estimatedProviderCostAtListPriceUSD: estimate,
+        orbs: [
+          {
+            size: null,
+            cpuCount: null,
+            memoryMB: null,
+            runtimeMs: 100,
+            usage: 1,
+          },
+        ],
+        tools: [{ tool: "web_search", calls: 2, usage: 0.5 }],
+        models: [
+          {
+            provider: "openai",
+            model: "fixture-model",
+            requests: 5,
+            inputTokens: 60,
+            outputTokens: 12,
+            cacheReadInputTokens: 3,
+            cacheCreationInputTokens: 4,
+            usage: usage - 1.5,
+            estimatedProviderCostAtListPriceUSD: estimate,
+          },
+        ],
+      }),
+    },
+  });
+  const workerEnd = sample("T-worker", end, 8, 2);
+  for (const row of [
+    workerEnd,
+    sample(owner, start, 2),
+    sample(owner, end, 3),
+    sample("T-worker", start, 5, 0.5),
+    sample("T-worker", inside, 7, 1),
+    sample("T-child", inside, 3, 0, "T-worker"),
+    sample("T-child", end, 4, 0, "T-worker"),
+    sample("T-retry", start, 2),
+    sample("T-retry", end, 2.5),
+    sample("T-reset", start, 3),
+    sample("T-reset", inside, 2),
+    sample("T-reset", end, 4),
+    sample("T-unknown", end, 9),
+  ])
+    expect(retainUsage(directory, owner, row)).toBe(true);
+  expect(retainUsage(directory, owner, workerEnd)).toBe(false);
+  expect(retainUsage(directory, owner, sample("T-worker", end, 80))).toBe(
+    false,
+  );
+  expect(
+    retainUsage(directory, owner, {
+      thread: "T-expired",
+      at: end,
+      parent: null,
+      result: { kind: "missing-or-expired" },
+    }),
+  ).toBe(true);
+
+  const before = await readFile(join(directory, "state.sqlite"));
+  const report = readUsageReport(directory, owner, usagePeriod(start, end));
+  expect(await readFile(join(directory, "state.sqlite"))).toEqual(before);
+  expect(report).toMatchObject({
+    coverage: "partial",
+    ampUsd: 5.5,
+    byokEstimatedUsd: 1.5,
+  });
+  const threads = Object.fromEntries(
+    report.threads.map((row) => [row.thread, row]),
+  );
+  expect(threads[owner]).toMatchObject({
+    attribution: { kind: "shared" },
+    ampUsd: 1,
+    byokEstimatedUsd: null,
+  });
+  expect(threads["T-worker"]).toMatchObject({
+    attribution: { ticket: "A", ticketState: "blocked" },
+    ampUsd: 3,
+    coverage: "complete",
+    lastObserved: {
+      result: { usage: { models: [{ provider: "openai", usage: 6.5 }] } },
+    },
+  });
+  expect(threads["T-child"]).toMatchObject({
+    attribution: { parent: "T-worker", ticket: "A" },
+    coverage: "partial",
+    ampUsd: 1,
+  });
+  expect(threads["T-retry"]).toMatchObject({
+    attribution: { ticket: "A" },
+    ampUsd: 0.5,
+  });
+  expect(threads["T-expired"]).toMatchObject({
+    latest: { kind: "missing-or-expired" },
+    ampUsd: null,
+  });
+  expect(threads["T-unknown"]).toMatchObject({
+    attribution: { kind: "unassigned" },
+    ampUsd: null,
+  });
+  expect(threads["T-reset"]).toMatchObject({
+    issue: "counter-decreased",
+    ampUsd: null,
+  });
+  expect(
+    readUsageReport(directory, owner, usagePeriod(inside, end)).ampUsd,
+  ).toBe(4);
+});
 
 test("phase lessons retain replaced sources and refuse unproven or unsafe summaries", async () => {
   const directory = await mkdtemp(join(tmpdir(), "factory-lessons-"));

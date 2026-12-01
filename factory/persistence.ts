@@ -38,6 +38,13 @@ import {
 import { greenMergeCheck, validMergeCheck } from "./github";
 import type { Actor, pipelineSteps } from "./pipeline";
 import type { Check } from "./config";
+import {
+  parseUsageResult,
+  summarizeUsage,
+  usageSource,
+  type UsageObservation,
+  type usagePeriod,
+} from "./usage";
 
 const modelFamilies = new Map<string, string>([
   ["alibaba", "alibaba"],
@@ -1703,7 +1710,10 @@ function validEvidence(item: Omit<Evidence, "content">) {
   );
 }
 
-function hasTable(db: Database, name: "evidence" | "lessons") {
+function hasTable(
+  db: Database,
+  name: "evidence" | "lessons" | "usage_observations",
+) {
   return !!db
     .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
     .get(name);
@@ -3235,6 +3245,79 @@ export function factoryRecords(directory: string) {
         nudges,
         requests: readAutomationRequests(db),
       };
+    })();
+  } finally {
+    db.close();
+  }
+}
+
+/** Retain the first observation for this source, thread and instant. @throws On lost ownership or failed I/O. */
+export function retainUsage(
+  directory: string,
+  owner: ThreadID,
+  row: UsageObservation,
+) {
+  const db = database(directory, false);
+  try {
+    return db
+      .transaction(() => {
+        if (readState(db).owner !== owner)
+          throw new Error("Usage requires the owning Foreman");
+        db.run(`CREATE TABLE IF NOT EXISTS usage_observations (
+        source TEXT NOT NULL, thread TEXT NOT NULL, at TEXT NOT NULL, parent TEXT, result TEXT NOT NULL,
+        PRIMARY KEY (source, thread, at))`);
+        return (
+          db
+            .query(
+              `INSERT INTO usage_observations (source, thread, at, parent, result)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(source, thread, at) DO NOTHING`,
+            )
+            .run(
+              usageSource,
+              row.thread,
+              row.at,
+              row.parent,
+              JSON.stringify(row.result),
+            ).changes === 1
+        );
+      })
+      .immediate();
+  } finally {
+    db.close();
+  }
+}
+
+/** Read only retained usage and native attribution from one snapshot. @throws On lost ownership or invalid storage. */
+export function readUsageReport(
+  directory: string,
+  owner: ThreadID,
+  period: ReturnType<typeof usagePeriod>,
+) {
+  const db = database(directory, true);
+  try {
+    return db.transaction(() => {
+      const state = readState(db);
+      if (state.owner !== owner)
+        throw new Error("Usage requires the owning Foreman");
+      const rows = hasTable(db, "usage_observations")
+        ? db
+            .query<
+              Omit<UsageObservation, "result"> & { result: string },
+              [string, string]
+            >(
+              `SELECT thread, at, parent, result FROM usage_observations
+             WHERE source = ? AND at <= ? ORDER BY thread, at`,
+            )
+            .all(usageSource, period.end)
+        : [];
+      return summarizeUsage(
+        state,
+        rows.map((row) => ({
+          ...row,
+          result: parseUsageResult(row.thread, JSON.parse(row.result)),
+        })),
+        period,
+      );
     })();
   } finally {
     db.close();

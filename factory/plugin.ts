@@ -33,6 +33,8 @@ import {
   hasRestoreHold,
   lifecycleStatus,
   repairAttemptCap,
+  readUsageReport,
+  retainUsage,
   runStage,
   runCheckpoint,
   stages,
@@ -53,6 +55,7 @@ import {
   type NativeHost,
 } from "./native";
 import { observerInstructions } from "./watchdog";
+import { fetchThreadUsage, usageCohort, usagePeriod } from "./usage";
 
 const controlActions = [
   "status",
@@ -228,6 +231,27 @@ function threadTarget(
   )
     throw new Error("Invalid checked thread target");
   return input.thread as PluginToolContext["thread"]["id"];
+}
+
+function usageOwner(directory: string, ctx: PluginToolContext) {
+  const state = factoryStatus(directory);
+  assertControlCaller(state, ctx.thread.id, "usage");
+  if (state.owner !== ctx.thread.id)
+    throw new Error("Usage requires the owning Foreman");
+  return state;
+}
+
+function usageTarget(state: State, input: Record<string, unknown>) {
+  inputKeys(input, ["action", "thread", "usageParent"]);
+  const thread = threadTarget({ thread: input.thread });
+  if (input.usageParent === undefined) return { thread, parent: null };
+  const parent = threadTarget({ thread: input.usageParent });
+  const cohort = usageCohort(state);
+  if (parent === thread || cohort.has(thread) || !cohort.has(parent))
+    throw new Error(
+      "Usage parent must be a known native parent of a separate, unregistered child",
+    );
+  return { thread, parent };
 }
 
 function pageInteger(value: unknown, minimum: number, maximum: number) {
@@ -499,6 +523,10 @@ export default function registerFactory(
     publicActions?: Parameters<typeof publicActionsCI>[1] & {
       repository: string;
     };
+    /** Trusted credential seam; production defaults to an explicitly provisioned M2M access token. */
+    usageToken?: () => string | undefined;
+    /** Substitute only the External API transport in fixture tests. */
+    usageFetch?: Parameters<typeof fetchThreadUsage>[2];
   } = {},
 ) {
   const remoteMonitoring = withPublicActions(
@@ -949,6 +977,56 @@ export default function registerFactory(
       (input, ctx) => factory.listLessons(input.ticket, ctx.thread.id),
     ],
     [
+      "collect-usage",
+      async (input, ctx) => {
+        const { directory } = factory;
+        const state = usageOwner(directory, ctx);
+        const { thread, parent } = usageTarget(state, input);
+        const token = (
+          options.usageToken ??
+          (() => process.env.FACTORY_AMP_USAGE_ACCESS_TOKEN)
+        )()?.trim();
+        if (!token) throw new Error("Amp usage collection is not configured");
+        ctx.signal?.throwIfAborted();
+        const approved = await ctx.ui.confirm({
+          title: "Collect Amp thread usage?",
+          message: `Read and retain lifetime usage for ${thread} in ${root}${parent ? `, attributed as a child of ${parent}` : ""}. This makes one request to the Amp External API.`,
+          requireHuman: true,
+        });
+        ctx.signal?.throwIfAborted();
+        if (approved !== true)
+          throw new Error("Usage collection requires human confirmation");
+        usageOwner(directory, ctx);
+        const result = await fetchThreadUsage(
+          thread,
+          token,
+          options.usageFetch ?? fetch,
+          ctx.signal,
+        );
+        ctx.signal?.throwIfAborted();
+        const at = new Date().toISOString();
+        const retained = retainUsage(directory, ctx.thread.id, {
+          thread,
+          at,
+          parent,
+          result,
+        });
+        return { thread, at, kind: result.kind, retained };
+      },
+    ],
+    [
+      "usage-report",
+      async (input, ctx) => {
+        inputKeys(input, ["action", "usageStart", "usageEnd"]);
+        usageOwner(factory.directory, ctx);
+        return readUsageReport(
+          factory.directory,
+          ctx.thread.id,
+          usagePeriod(input.usageStart, input.usageEnd),
+        );
+      },
+    ],
+    [
       "discover",
       (_input, ctx) => factory.discovery("discover", {}, ctx.thread.id),
     ],
@@ -1115,6 +1193,22 @@ export default function registerFactory(
         },
         incident: { type: "string", minLength: 1 },
         thread: { type: "string", pattern: "^T-[a-zA-Z0-9_-]+$" },
+        usageParent: {
+          type: "string",
+          pattern: "^T-[a-zA-Z0-9_-]+$",
+          description:
+            "For owner-only collect-usage: optional known native parent of the explicit child thread. Requires human confirmation for the exact target and attribution.",
+        },
+        usageStart: {
+          type: "string",
+          description:
+            "For owner-only usage-report: inclusive starting observation boundary (UTC ISO timestamp with milliseconds). Reads local storage only.",
+        },
+        usageEnd: {
+          type: "string",
+          description:
+            "For usage-report: ending observation boundary (UTC ISO timestamp with milliseconds).",
+        },
         role: { type: "string", enum: ["worker", "reviewer"] },
         full: { type: "boolean" },
         from: { type: "string", enum: ["start", "end"] },
