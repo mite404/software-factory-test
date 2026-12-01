@@ -7,7 +7,8 @@
 - Initial priority: P1
 - Effort: Large
 - Risk: high; the verifier controls exact-candidate acceptance evidence and failure recovery.
-- Status: local opt-in implementation; not rolled out. `v1-ticket20` remains blocked.
+- Status: merged in PR #119; governed smoke test passed on the coordinator orb. The live
+  installation has not opted in, so live usage collection for `v1-ticket20` remains blocked.
 - Planned at: `30a3d5f267894108beaf62960cd1143850a84ef1`, 2026-12-01.
 - Local path: `docs/feats/verifier-isolation/F047-isolate-native-verifier.md`
 
@@ -67,6 +68,20 @@ session, including a missing `flock` executable. Only the diagnostic write takes
 lock after recovery releases the retired directory lock. Each write attempt joins the same local
 queue as a gate. Cleanup and any delay before retrying a busy lock stay outside that queue.
 Usage remains disabled.
+
+### Governed smoke test (2026-12-01)
+
+The installed `factory-foreman` passed the policy check and ran one disposable ticket on the
+coordinator orb. The first gate failed closed because the configured root filesystem path
+contained `..`. After reopening the Foreman with canonical paths and reconnecting the original
+worker, attempt 3 passed on the unchanged revision `9934411c863187b3d43df22f4aa200d4a9bd8e74`.
+The gate confirmed the synthetic credential was absent and the synthetic retained file was
+unreadable. Cold review passed on the same revision with no findings, and the Foreman recorded
+the ticket as done, paused the fixture, and cleared its watchdog schedule.
+
+This verifies the installed adapter and isolated gate on the test fixture. It does not verify
+activation on a live factory installation. No PR was published from the fixture and no live usage
+was collected.
 
 ### Prototype evidence (2026-12-01)
 
