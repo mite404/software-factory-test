@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 const mergeQuery = `query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String) {
   repository(owner:$owner,name:$repo) {
     pullRequest(number:$pr) {
-      headRefOid state mergeCommit { oid }
+      headRefOid baseRefName state mergeCommit { oid }
       commits(last:1) { nodes { commit {
         oid statusCheckRollup { contexts(first:100,after:$endCursor) {
           totalCount pageInfo { hasNextPage endCursor }
@@ -105,9 +105,14 @@ function rollupCommit(pull: Record<string, unknown>) {
   return row(row(nodes[0]).commit);
 }
 
-function pullHead(page: unknown) {
+function pullHead(page: unknown): {
+  head: string;
+  merge: string | null;
+  state: string;
+  base?: string;
+} {
   const pull = pullRow(page);
-  const { headRefOid: head, state } = pull;
+  const { headRefOid: head, baseRefName: base, state } = pull;
   const merge = pull.mergeCommit === null ? null : row(pull.mergeCommit).oid;
   if (
     typeof head !== "string" ||
@@ -116,7 +121,12 @@ function pullHead(page: unknown) {
     (merge !== null && typeof merge !== "string")
   )
     throw new Error("Malformed GitHub pull request evidence");
-  return { head, merge, state };
+  return {
+    head,
+    merge,
+    state,
+    base: typeof base === "string" ? base : undefined,
+  };
 }
 
 function checkRollup(page: unknown, head: string) {

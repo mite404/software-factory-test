@@ -156,7 +156,9 @@ review feedback, or an answer to a question. Find its current stage and continue
    with the ticket, branch, exact accepted revision and `expectPr: true`. After PR creation, call
    `record-publication` with the same identity and PR number. If interrupted, inspect the existing
    branch and PR before recording them; do not repeat a push or PR creation to recover monitoring.
-   After the merge, fetch the root checkout's configured upstream and call `record-merge` with
+   For a confirmed monitored PR on `origin/main`, let enabled native reconciliation record the
+   verified merge. It can fast-forward a clean checkout and dispatch admitted work on a later
+   wake. For other merges, fetch the configured upstream and call `record-merge` with
    the accepted ticket ID, integer `pr` number, and full merge `commit` hash. Do not pass a URL.
    Recording verifies the merged PR, merge parents and complete set of checks on the exact PR head.
    If it refuses, leave the ticket accepted. Only with explicit operator approval may you repeat

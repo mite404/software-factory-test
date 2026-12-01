@@ -738,6 +738,148 @@ function quality(
   };
 }
 
+test.each(["fast-forward", "restart"])(
+  "watchdog records a verified main merge and dispatches once (%s)",
+  async (mode) => {
+    const f = await preparationFixture(() => "");
+    const remote = join(f.root, ".git", "disposable.git");
+    f.git("init", "--bare", "-q", remote);
+    f.git("branch", "-M", "main");
+    f.git("remote", "add", "origin", remote);
+    await Bun.write(
+      join(f.root, "tickets.json"),
+      JSON.stringify([
+        { id: "A", brief: "First", after: [] },
+        { id: "B", brief: "Next", after: ["A"] },
+      ]),
+    );
+    f.git("commit", "-qam", "queue");
+    const base = f.git("rev-parse", "HEAD");
+    f.git("push", "-u", "origin", "main");
+    f.git("checkout", "-qb", "release");
+    await Bun.write(join(f.root, "result.txt"), "published\n");
+    f.git("add", "result.txt");
+    f.git("commit", "-qm", "candidate");
+    const revision = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", "main");
+    f.git("merge", "--no-ff", "-qm", "merge PR", "release");
+    const commit = f.git("rev-parse", "HEAD");
+    f.git("push", "origin", "main");
+    f.git("reset", "--hard", revision);
+    const owner = "T-owner";
+    const repository = "fixture/disposable";
+    const engine = f.factory();
+    const storage = openPersistence(engine.directory, []);
+    storage.commit(
+      {
+        enabled: true,
+        owner,
+        runs: {
+          A: {
+            kind: "done",
+            revision,
+            attempt: 1,
+            acceptedBase: base,
+            thread: "T-first",
+            insight: "First verified",
+          },
+        },
+        publications: {
+          A: {
+            repository,
+            branch: "release",
+            revision,
+            attempt: 1,
+            worker: "T-first",
+            coordinator: owner,
+            ci: { available: false, coverage: { status: "absent" } },
+            review: { pr: 7, available: false, coverage: { status: "absent" } },
+          },
+        },
+      },
+      "A",
+      "fixture",
+      "accepted and published",
+    );
+    storage.close();
+    let merged = false;
+    let green = true;
+    f.host.readPullRequest = () => ({
+      state: merged ? "MERGED" : "OPEN",
+      head: revision,
+      base: "main",
+      merge: merged ? commit : null,
+      checks: [
+        {
+          __typename: "StatusContext",
+          context: "quality",
+          state: green ? "SUCCESS" : "FAILURE",
+        },
+      ],
+    });
+    f.host.remoteMonitoring = {
+      repository,
+      async ci() {
+        return quality(revision, "passed");
+      },
+      async review() {
+        return { revision, finding: null };
+      },
+      async subscription() {
+        return "fixture-watch";
+      },
+      async subscribe() {
+        throw new Error("Unexpected subscription");
+      },
+    };
+    let creates = 0;
+    f.host.create = async () => {
+      creates++;
+      return "T-second";
+    };
+    f.host.send = async () => {};
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    merged = true;
+    green = false;
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+    expect(f.git("rev-parse", "HEAD")).toBe(revision);
+    green = true;
+    if (mode === "restart") {
+      // An already-integrated merge can be recorded while a local edit holds dispatch.
+      f.git("merge", "--ff-only", "origin/main");
+      const edit = join(f.root, "operator-edit");
+      await Bun.write(edit, "leave intact\n");
+      expect(await engine.tick("reconcile").catch(String)).toContain(
+        "Commit existing changes before dispatch",
+      );
+      expect(creates).toBe(0);
+      expect(await Bun.file(edit).text()).toBe("leave intact\n");
+      await rm(edit);
+    } else {
+      await engine.tick("reconcile");
+      expect(f.git("rev-parse", "HEAD")).toBe(commit);
+    }
+    expect(factoryStatus(engine.directory).runs.A).toMatchObject({
+      merge: { pr: 7, commit },
+    });
+    const restarted = f.factory();
+    await restarted.tick("reconcile");
+    await restarted.tick("reconcile");
+    expect(factoryStatus(engine.directory).runs.B).toMatchObject({
+      thread: "T-second",
+      base: commit,
+    });
+    expect(creates).toBe(1);
+    expect(
+      factoryEvents(engine.directory)?.filter(
+        ({ action }) => action === "merge-recorded",
+      ),
+    ).toHaveLength(1);
+  },
+  15_000,
+);
+
 test("a confirmed push survives an ambiguous monitoring registration and restart", async () => {
   const f = await preparationFixture(() => "");
   const remote = join(f.root, ".git", "disposable.git");

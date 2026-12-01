@@ -1529,6 +1529,15 @@ historical records remain unchanged and repeat-safe without a decision.
 Recording works while paused, preserves the enabled state, and never dispatches work or changes
 watchdog schedules. Backfill older accepted tickets once from their pull request records.
 
+For an enabled factory tracking `origin/main`, native reconciliation checks confirmed monitored
+PRs using the saved PR number and exact revision. A PR must target `main`. GitHub evidence and
+the same Git and terminal CI/review checks as `record-merge` must pass. A clean checkout can
+fast-forward to the verified merge; a dirty or diverged checkout is never reset. After a
+fast-forward the next reconcile reloads the checkout's inputs before dispatch. Until the merge
+is recorded, dependents of that monitored PR wait. This does not admit planned tickets.
+The existing PR subscription can wake the Foreman sooner; the watchdog also checks without an
+event. Exceptional landings and explicit rename proofs still require owner recording.
+
 Both recording actions return `nextTicket` from the saved SQLite queue in its stored order, even
 on a repeat. It names the first ticket without a run whose prerequisites have durable proof, or
 is `null` when none qualifies. For an open publication, ordinary reconciliation must refresh
