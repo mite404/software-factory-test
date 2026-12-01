@@ -21,15 +21,23 @@ const mergeQuery = `query($owner:String!,$repo:String!,$pr:Int!,$endCursor:Strin
 }`;
 
 /** Resolve only the current branch's configured github.com remote. */
-export function githubRepository(root: string): string | null {
+export function githubRepository(
+  root: string,
+  remoteName?: string,
+): string | null {
   const git = (...args: string[]) =>
     execFileSync("git", ["-C", root, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   try {
-    const branch = git("branch", "--show-current");
-    const remote = git("config", "--get", `branch.${branch}.remote`);
+    const remote =
+      remoteName ??
+      git(
+        "config",
+        "--get",
+        `branch.${git("branch", "--show-current")}.remote`,
+      );
     const url = git("remote", "get-url", remote);
     const match =
       /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
@@ -101,19 +109,21 @@ function pullHead(page: unknown) {
   const pull = pullRow(page);
   const { headRefOid: head, state } = pull;
   const merge = pull.mergeCommit === null ? null : row(pull.mergeCommit).oid;
-  const commit = rollupCommit(pull);
   if (
     typeof head !== "string" ||
     !/^[a-f0-9]{40}$/.test(head) ||
-    head !== commit.oid
-  )
-    throw new Error("GitHub check attribution does not match the PR head");
-  if (
     typeof state !== "string" ||
     (merge !== null && typeof merge !== "string")
   )
     throw new Error("Malformed GitHub pull request evidence");
-  return { head, merge, state, rollup: commit.statusCheckRollup };
+  return { head, merge, state };
+}
+
+function checkRollup(page: unknown, head: string) {
+  const commit = rollupCommit(pullRow(page));
+  if (commit.oid !== head)
+    throw new Error("GitHub check attribution does not match the PR head");
+  return commit.statusCheckRollup;
 }
 
 function checkPage(rollup: unknown, morePages: boolean) {
@@ -165,8 +175,8 @@ function collectCheckIDs(checks: Record<string, unknown>[], ids: Set<string>) {
   }
 }
 
-/** Read and attribute every check to the observed PR head, without writing to GitHub.
- * @throws On unavailable, incomplete or unattributed evidence.
+/** Read PR identity without writing to GitHub. The checks getter validates the full rollup.
+ * @throws On unavailable or malformed identity, or on access to invalid checks.
  */
 export function readPullRequest(
   root: string,
@@ -207,17 +217,35 @@ export function readPullRequest(
   }
   if (!Array.isArray(pages) || !pages.length)
     throw new Error("Incomplete GitHub check evidence");
-  const { rollup, ...snapshot } = pullHead(pages[0]);
-  const first = checkPage(rollup, pages.length > 1);
+  const snapshot = pullHead(pages[0]);
+  for (const page of pages.slice(1)) {
+    if (!isDeepStrictEqual(snapshot, pullHead(page)))
+      throw new Error("GitHub pull request identity changed during pagination");
+  }
+  return {
+    ...snapshot,
+    get checks() {
+      return pullChecks(pages, snapshot);
+    },
+  };
+}
+
+function pullChecks(pages: unknown[], snapshot: ReturnType<typeof pullHead>) {
+  const first = checkPage(
+    checkRollup(pages[0], snapshot.head),
+    pages.length > 1,
+  );
   const { total, checks } = first;
   const ids = new Set<string>();
   const cursors = new Set<string>();
   validateCheckCursor(first, cursors);
   collectCheckIDs(checks, ids);
   for (let index = 1; index < pages.length; index++) {
-    const { rollup, ...pull } = pullHead(pages[index]);
-    const page = checkPage(rollup, index < pages.length - 1);
-    if (!isDeepStrictEqual(snapshot, pull) || total !== page.total)
+    const page = checkPage(
+      checkRollup(pages[index], snapshot.head),
+      index < pages.length - 1,
+    );
+    if (total !== page.total)
       throw new Error("GitHub pull request evidence changed during pagination");
     validateCheckCursor(page, cursors);
     collectCheckIDs(page.checks, ids);
@@ -225,5 +253,5 @@ export function readPullRequest(
   }
   if (checks.length !== total)
     throw new Error("Incomplete GitHub check evidence");
-  return { ...snapshot, checks };
+  return checks;
 }

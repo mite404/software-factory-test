@@ -60,6 +60,7 @@ import {
   ciStatus,
   publicationRequest,
   reconcilePublication,
+  terminalPublicationCI,
   type Publication,
   type RemoteMonitoring,
 } from "./remote-monitoring";
@@ -228,6 +229,8 @@ export type Bookkeeping = {
 export type NativeHost = {
   /** Read the merged PR and checks attributed to its exact head. @throws On unavailable evidence. */
   readPullRequest?(pr: number): ReturnType<typeof readPullRequest>;
+  /** Resolve the repository that owns the publication branch. */
+  publicationRepository?(): string | null;
   /** Trusted, explicitly installed remote observation capability. Omission preserves local-only execution. */
   remoteMonitoring?: RemoteMonitoring;
   /** Require supported platform identity before governed execution. @throws On unknown or unrestricted ownership. */
@@ -1167,23 +1170,29 @@ function checkRefusal(checks: Record<string, unknown>[]) {
     return `Check ${String(failed.name ?? failed.context ?? failed.__typename)} is not green (${String(failed.status ?? failed.state)} / ${String(failed.conclusion)})`;
 }
 
-function mergeEvidence(
+function mergeParents(
   root: string,
   commit: string,
   pull: ReturnType<typeof readPullRequest>,
-  decision: string | undefined,
 ) {
-  const { head, checks } = pull;
   if (pull.state !== "MERGED") throw new Error("Pull request is not merged");
   if (pull.merge !== commit)
     throw new Error("Pull request merge commit does not match");
   const parents = git(root, "show", "-s", "--format=%P", commit)
     .split(/\s+/)
     .filter(Boolean);
-  if (parents[1] !== undefined && parents[1] !== head)
+  if (parents[1] !== undefined && parents[1] !== pull.head)
     throw new Error("Merge commit second parent does not match the PR head");
+  return parents.length;
+}
+
+function mergeEvidence(
+  { head, checks }: ReturnType<typeof readPullRequest>,
+  parentCount: number,
+  decision: string | undefined,
+) {
   const reason =
-    parents.length !== 2
+    parentCount !== 2
       ? "Expected a merge commit with exactly two parents"
       : checkRefusal(checks);
   if (reason) {
@@ -1640,10 +1649,14 @@ function canRecordMerge(
   run: Run | undefined,
   state: State,
   ticket: string,
+  terminalMonitoring: boolean,
 ): run is Extract<Run, { kind: "done" }> {
   return (
     admitsRun(run, "record-merge") &&
-    fullyVerified(run, publicationForTicket(state, ticket))
+    fullyVerified(
+      run,
+      terminalMonitoring ? undefined : publicationForTicket(state, ticket),
+    )
   );
 }
 
@@ -2397,6 +2410,7 @@ function publicationMatches(
 }
 
 function publicationFeedback(publication: Publication) {
+  if (publication.pending) return "";
   const { ci, review } = publication;
   return [
     ciStatus(ci) === "failed"
@@ -2733,6 +2747,22 @@ function assertHandoff(
     throw new Error("Handoff requires the original factory/root fingerprint");
 }
 
+function transferOpenPublications(state: State, to: ThreadID) {
+  for (const [ticket, publication] of Object.entries(
+    state.publications ?? {},
+  )) {
+    const run = state.runs[ticket];
+    if (run?.kind === "done" && run.merge) continue;
+    publication.coordinator = to;
+    publication.ci.available = false;
+    publication.ci.coverage = { status: "unavailable" };
+    if (publication.review) {
+      publication.review.available = false;
+      publication.review.coverage.status = "unavailable";
+    }
+  }
+}
+
 function transferOwnership(
   state: State,
   from: ThreadID,
@@ -2743,15 +2773,7 @@ function transferOwnership(
   state.foreman ??= { notes: [], handoffs: [] };
   state.foreman.handoffs.push({ at, from, to, decision, clear: "pending" });
   state.owner = to;
-  for (const publication of Object.values(state.publications ?? {})) {
-    publication.coordinator = to;
-    publication.ci.available = false;
-    publication.ci.coverage = { status: "unavailable" };
-    if (publication.review) {
-      publication.review.available = false;
-      publication.review.coverage = { status: "unavailable" };
-    }
-  }
+  transferOpenPublications(state, to);
   for (const run of Object.values(state.runs)) {
     if (run.kind === "done" || !run.incident) continue;
     run.incident.owner = to;
@@ -3346,7 +3368,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             "Native worker dispatch is held; inspect admission and lane state",
           );
       }
-      requireCreation();
+      if (creation)
+        assertNewThread(state, owner, creation.ticket, creation.role);
       let savedRuns = structuredClone(state.runs);
       function incident(
         ticket: string,
@@ -3889,7 +3912,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           recordFullGate(ticket, run.fullGate);
         }
       }
-      await observePublications();
+      const remoteEvidenceRefreshed = await observePublications();
+      requireCreation();
       if (!state.enabled || !config.execute || !state.owner) return state;
       const wake = () => {
         void tick("reconcile").catch((error) =>
@@ -3954,6 +3978,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           commit(task.id, "create-retried", decision);
           return state;
         }
+        if (run.kind === "creating") requirePrerequisites(task);
         const create =
           run.kind === "creating"
             ? () => createWorker(task, run.base, run.worktree)
@@ -5319,14 +5344,36 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         return laneField(state.runs[task.id] ?? taskLane(task));
       }
 
+      function prerequisitesVerified(task: Task) {
+        return task.after.every((id) => {
+          const run = state.runs[id];
+          const publication = publicationForTicket(state, id);
+          return (
+            fullyVerified(run, publication) &&
+            (!publication ||
+              (run?.kind === "done" && !!run.merge) ||
+              (remoteEvidenceRefreshed &&
+                publicationMatches(
+                  publication,
+                  run,
+                  state.owner,
+                  host.remoteMonitoring?.repository,
+                )))
+          );
+        });
+      }
+
+      function requirePrerequisites(task: Task) {
+        if (!prerequisitesVerified(task))
+          throw new Error("Native worker dispatch is held by prerequisites");
+      }
+
       function dispatchEligible(task: Task) {
         return (
           task.intake !== "planned" &&
           !fullGateBarrier() &&
           !state.runs[task.id] &&
-          task.after.every((id) =>
-            fullyVerified(state.runs[id], state.publications?.[id]),
-          ) &&
+          prerequisitesVerified(task) &&
           (!task.lane || !!config.lightWorker) &&
           !laneHeld(
             state.runs,
@@ -5433,6 +5480,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const run = state.runs[task.id];
           if (
             !admitsRun(run, "retry-setup") ||
+            !prerequisitesVerified(task) ||
             laneHeld(state.runs, runLane(run), "retry-setup", twoLanes, task.id)
           )
             continue;
@@ -5460,13 +5508,19 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       return state;
 
       async function observePublications() {
+        const connected = currentTools(tools);
         if (
-          action === "reconcile" &&
-          owner &&
-          owner === state.owner &&
-          currentTools(tools)
+          (action !== "reconcile" &&
+            action !== "retry-create" &&
+            action !== "retry-setup") ||
+          !owner ||
+          owner !== state.owner ||
+          !connected ||
+          !host.remoteMonitoring
         )
-          await reconcilePublications(persistence!, owner);
+          return false;
+        await reconcilePublications(persistence!, owner, connected);
+        return !!currentTools(connected);
       }
 
       async function settleWork() {
@@ -6588,15 +6642,17 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
   async function reconcilePublications(
     storage: ReturnType<typeof openPersistence>,
     owner: ThreadID,
+    tools?: ConnectedTools,
     only?: string,
   ) {
     const adapter = host.remoteMonitoring;
     if (!adapter) return;
     const state = storage.state;
-    for (const [ticket, publication] of Object.entries(
-      state.publications ?? {},
-    )) {
-      if (only && ticket !== only) continue;
+    const confirmed = Object.entries(state.publications ?? {}).filter(
+      ([ticket, publication]) =>
+        !publication.pending && (!only || only === ticket),
+    );
+    for (const [ticket, publication] of confirmed) {
       if (
         !publicationMatches(
           publication,
@@ -6606,7 +6662,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         )
       )
         continue;
-      const next = await reconcilePublication(adapter, publication);
+      const next = await reconcilePublication(adapter, publication, tools);
       if (fullyVerified(state.runs[ticket], next)) delete next.repairHold;
       if (isDeepStrictEqual(next, publication)) continue;
       state.publications![ticket] = next;
@@ -6619,7 +6675,17 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     }
   }
 
-  function confirmPublishedTip({ branch, revision, review }: Publication) {
+  function confirmPublishedTip({
+    repository,
+    branch,
+    revision,
+    review,
+  }: Publication) {
+    if (
+      host.publicationRepository &&
+      host.publicationRepository() !== repository
+    )
+      throw new Error("Origin does not match the monitoring repository");
     const ref = `refs/heads/${branch}`;
     git(root, "check-ref-format", ref);
     const tip = execFileSync(
@@ -6679,38 +6745,57 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     const state = storage.state;
     const prior = publicationForTicket(state, ticket);
     requirePublicationIdentity(prior, next);
-    const sameRevision =
-      prior?.revision === next.revision && prior.attempt === next.attempt;
-    if (sameRevision && prior.review?.pr === next.review?.pr) return;
-    confirmPublishedTip(next);
-    if (sameRevision) next.ci = prior.ci;
+    if (prior?.revision === next.revision && prior.attempt === next.attempt) {
+      preservePrHold(prior, next);
+      if (samePublicationPhase(prior, next)) return;
+      next.ci = prior.ci;
+    }
+    if (!next.pending) confirmPublishedTip(next);
     state.publications = { ...state.publications, [ticket]: next };
     storage.commit(
       state,
       ticket,
-      "publication-confirmed",
+      next.pending ? "publication-prepared" : "publication-confirmed",
       JSON.stringify(next),
     );
   }
 
-  /** Record an already-published exact revision before attempting monitoring. Never pushes.
+  function samePublicationPhase(prior: Publication, next: Publication) {
+    return (
+      prior.pending === next.pending && prior.review?.pr === next.review?.pr
+    );
+  }
+
+  function preservePrHold(prior: Publication, next: Publication) {
+    if (next.pending) {
+      if (prior.pending !== "push") next.pending = "pr";
+    } else if (prior.pending === "pr" && !next.review) {
+      throw new Error("Publication confirmation requires a pull request");
+    }
+  }
+
+  /** Prepare publication before push, or confirm an exact published revision before monitoring.
    * @throws On an ineligible caller, missing capability, conflicting identity or unconfirmed ref.
    */
   function recordPublication(
     request: unknown,
     owner: ThreadID,
+    tools?: ConnectedTools,
+    action: "prepare-publication" | "record-publication" = "record-publication",
   ): Promise<State> {
     const result = pending
       .catch(() => {})
       .then(() =>
-        saveRecord("record-publication", owner, async (storage) => {
+        saveRecord(action, owner, async (storage) => {
           const input = publicationRequest(request);
-          savePublication(
-            storage,
-            input.ticket,
-            publicationFor(storage.state, input, owner),
-          );
-          await reconcilePublications(storage, owner, input.ticket);
+          const next = publicationFor(storage.state, input, owner);
+          if (action === "prepare-publication") {
+            git(root, "check-ref-format", `refs/heads/${next.branch}`);
+            next.pending = input.expectPr || input.pr ? "pr" : "push";
+          }
+          savePublication(storage, input.ticket, next);
+          if (!next.pending)
+            await reconcilePublications(storage, owner, tools, input.ticket);
           return storage.state;
         }),
       );
@@ -6718,20 +6803,127 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     return result;
   }
 
+  function mergePublication(
+    state: State,
+    ticket: string,
+    pr: number,
+    owner?: ThreadID,
+  ) {
+    const publication = publicationForTicket(state, ticket);
+    const monitoring = host.remoteMonitoring;
+    if (!monitoring) {
+      if (publication)
+        throw new Error(
+          "Merge recording requires the publication's monitoring adapter",
+        );
+      return;
+    }
+    if (
+      !publication ||
+      (publication.review
+        ? publication.review.pr !== pr
+        : !publication.pending) ||
+      !publicationMatches(
+        publication,
+        state.runs[ticket],
+        owner,
+        monitoring.repository,
+      )
+    )
+      throw new Error(
+        "Merge recording requires a matching monitored pull request",
+      );
+    return { publication, monitoring };
+  }
+
+  async function readMergeEvidence(
+    binding: ReturnType<typeof mergePublication>,
+    input: ReturnType<typeof parseMergeRequest>,
+    decision: string | undefined,
+    storage: ReturnType<typeof openPersistence>,
+  ) {
+    if (!host.readPullRequest)
+      throw new Error("No GitHub pull request reader configured");
+    const pull = host.readPullRequest(input.pr);
+    const parentCount = mergeParents(root, input.commit, pull);
+    if (!binding) return mergeEvidence(pull, parentCount, decision);
+    const { monitoring, publication } = binding;
+    if (pull.head !== publication.revision)
+      throw new Error(
+        "Pull request head does not match the monitored revision",
+      );
+    const ci = await saveTerminalCI(binding, input.ticket, storage);
+    const evidence = mergeEvidence(pull, parentCount, decision);
+    if (
+      evidence.exception ||
+      !(await terminalReviewClear(binding, input.pr, ci))
+    )
+      throw new Error(
+        "Monitored merge requires green checks and clear exact-head review evidence",
+      );
+    const current = await saveTerminalCI(binding, input.ticket, storage);
+    if (
+      ciStatus(current) !== "passed" ||
+      !isDeepStrictEqual(ci.checks, current.checks)
+    )
+      throw new Error(
+        "Monitored merge requires green checks from the same CI attempts after review",
+      );
+    publication.ci = current;
+    return { ...evidence, monitoredRepository: monitoring.repository };
+  }
+
+  async function saveTerminalCI(
+    {
+      monitoring,
+      publication,
+    }: NonNullable<ReturnType<typeof mergePublication>>,
+    ticket: string,
+    storage: ReturnType<typeof openPersistence>,
+  ) {
+    const ci = await terminalPublicationCI(monitoring, publication);
+    // Keep newer attempts even if this merge is refused or the review read fails.
+    const unverified = { ...ci, available: false };
+    if (!isDeepStrictEqual(unverified, publication.ci)) {
+      publication.ci = unverified;
+      storage.commit(
+        storage.state,
+        ticket,
+        "publication-monitoring",
+        JSON.stringify(publication),
+      );
+    }
+    return ci;
+  }
+
+  async function terminalReviewClear(
+    {
+      monitoring,
+      publication,
+    }: NonNullable<ReturnType<typeof mergePublication>>,
+    pr: number,
+    ci: Publication["ci"],
+  ) {
+    if (ciStatus(ci) !== "passed") return false;
+    const review = await monitoring.review?.(pr, true);
+    return review?.revision === publication.revision && review.finding === null;
+  }
+
   /** Record an owner's verified merge without lifecycle or watchdog effects. @throws On invalid evidence, conflicts, or failed I/O. */
   function recordMerge(request: unknown, owner?: ThreadID): Promise<State> {
     const result = pending
       .catch(() => {})
       .then(() =>
-        saveRecord("record-merge", owner, (persistence) => {
-          const { ticket, pr, commit, renames } = parseMergeRequest(request);
+        saveRecord("record-merge", owner, async (persistence) => {
+          const input = parseMergeRequest(request);
+          const { ticket, pr, commit, renames } = input;
           const decision = mergeDecision(request);
           const detail = renames ? JSON.stringify({ commit, renames }) : commit;
           const state = persistence.state;
           const run = Object.hasOwn(state.runs, ticket)
             ? state.runs[ticket]
             : undefined;
-          if (!canRecordMerge(run, state, ticket))
+          if (!canRecordMerge(run, state, ticket, !!host.remoteMonitoring))
             throw new Error(
               "Merge recording requires a done ticket with full verification",
             );
@@ -6744,15 +6936,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               throw new Error("Conflicting merge record");
             return state;
           }
+          const binding = mergePublication(state, ticket, pr, owner);
           const at = verifyMerge(root, run, commit, renames);
-          if (!host.readPullRequest)
-            throw new Error("No GitHub pull request reader configured");
-          const evidence = mergeEvidence(
-            root,
-            commit,
-            host.readPullRequest(pr),
+          const evidence = await readMergeEvidence(
+            binding,
+            input,
             decision,
+            persistence,
           );
+          if (binding) confirmMergedPublication(binding.publication, pr);
           run.merge = { pr, commit, at, evidence };
           persistence.commit(state, ticket, "merge-recorded", detail);
           return state;
@@ -6760,6 +6952,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       );
     pending = result;
     return result;
+  }
+
+  function confirmMergedPublication(publication: Publication, pr: number) {
+    delete publication.pending;
+    publication.review ??= {
+      pr,
+      available: false,
+      coverage: { status: "absent" },
+    };
   }
 
   /** Record an owner's externally landed candidate without dispatch or watchdog effects. @throws On stale incidents, invalid proof, conflicts, or failed I/O. */

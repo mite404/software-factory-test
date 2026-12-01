@@ -65,6 +65,7 @@ export type MergeRecord = {
   evidence?: {
     head: string;
     checks: Record<string, unknown>[];
+    monitoredRepository?: string;
     exception?: { decision: string; reason: string };
   };
 };
@@ -1099,7 +1100,40 @@ function runningStage(run: Extract<Run, { kind: "running" }>): StageStep {
   return postBuildStage(run);
 }
 
-/** Whether a run can satisfy an acceptance dependency. Landing proof alone never qualifies. */
+function remoteProof(
+  run: Extract<Run, { kind: "done" }>,
+  publication: Publication,
+) {
+  const { ci, review } = publication;
+  const merge = run.merge;
+  if (merge?.evidence?.monitoredRepository === publication.repository)
+    return (
+      merge.pr === review?.pr &&
+      merge.evidence.head === publication.revision &&
+      !merge.evidence.exception
+    );
+  return ciStatus(ci) === "passed" && activeReviewClear(review);
+}
+
+function activeReviewClear(review: Publication["review"]) {
+  return (
+    !review ||
+    (review.available &&
+      review.coverage.status === "watching" &&
+      review.finding === null)
+  );
+}
+
+function awaitingRemoteProof(run: Run, publication?: Publication) {
+  return (
+    publication &&
+    !publication.pending &&
+    fullyVerified(run) &&
+    !fullyVerified(run, publication)
+  );
+}
+
+/** Check exact local acceptance and any required remote proof. */
 export function fullyVerified(
   run: Run | undefined,
   publication?: Publication,
@@ -1108,14 +1142,11 @@ export function fullyVerified(
     run?.kind === "done" &&
     (!run.fullGate || run.fullGate.status === "passed") &&
     (!publication ||
-      (publication.revision === run.revision &&
+      (!publication.pending &&
+        publication.revision === run.revision &&
         publication.attempt === run.attempt &&
         publication.worker === run.thread &&
-        ciStatus(publication.ci) === "passed" &&
-        (!publication.review ||
-          (publication.review.available &&
-            publication.review.coverage.status === "watching" &&
-            publication.review.finding === null))))
+        remoteProof(run, publication)))
   );
 }
 
@@ -1183,7 +1214,7 @@ export function runStage(
   publication?: Publication,
 ) {
   const [stage, step] = run
-    ? publication && fullyVerified(run) && !fullyVerified(run, publication)
+    ? awaitingRemoteProof(run, publication)
       ? (["published", "merge"] satisfies StageStep)
       : stageOf(run)
     : [intake === "planned" ? ("planned" as const) : ("queued" as const), null];
@@ -2123,6 +2154,25 @@ function validMergeChecks(checks: Record<string, unknown>[]) {
   return new Set(ids).size === ids.length;
 }
 
+function validMonitoredRepository(evidence: Record<string, unknown>) {
+  const { monitoredRepository, exception } = evidence;
+  return (
+    monitoredRepository === undefined ||
+    (typeof monitoredRepository === "string" &&
+      /^[\w-]+\/[\w.-]+$/.test(monitoredRepository) &&
+      exception === undefined)
+  );
+}
+
+function validMergeOutcome(
+  checks: Record<string, unknown>[],
+  exception: unknown,
+) {
+  return exception === undefined
+    ? checks.length > 0 && checks.every(greenMergeCheck)
+    : validMergeException(exception);
+}
+
 function validMergeEvidence(value: unknown) {
   if (value === undefined) return true;
   const evidence = record(value);
@@ -2132,11 +2182,10 @@ function validMergeEvidence(value: unknown) {
     Array.isArray(evidence.checks) &&
     validMergeChecks(evidence.checks) &&
     Object.keys(evidence).every((key) =>
-      ["head", "checks", "exception"].includes(key),
+      ["head", "checks", "exception", "monitoredRepository"].includes(key),
     ) &&
-    (evidence.exception === undefined
-      ? evidence.checks.length > 0 && evidence.checks.every(greenMergeCheck)
-      : validMergeException(evidence.exception))
+    validMonitoredRepository(evidence) &&
+    validMergeOutcome(evidence.checks, evidence.exception)
   );
 }
 

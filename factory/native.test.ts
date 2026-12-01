@@ -19,6 +19,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readPullRequest } from "./github";
 import {
   configuration,
   effectiveDefinition,
@@ -786,6 +787,10 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   );
   storage.close();
 
+  await rejects(
+    engine.recordMerge({ ticket: "A", pr: 7, commit: revision }, owner),
+    /matching monitored pull request/,
+  );
   await engine.recordPublication(request, owner);
   expect(factoryStatus(engine.directory).publications?.A).toMatchObject({
     revision,
@@ -865,6 +870,10 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
   adapter.ci = async () => rollup(3, "passed");
   const fresh = await reconcile();
   expect(fullyVerified(fresh.runs.A, fresh.publications?.A)).toBe(true);
+  await rejects(
+    engine.recordMerge({ ticket: "A", pr: 7, commit: revision }, "T-new"),
+    /matching monitored pull request/,
+  );
   adapter.ci = async () => {
     throw new Error("CI read offline after terminal result");
   };
@@ -881,6 +890,404 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     `${revision}\trefs/heads/release`,
   );
 });
+
+test("a wake without connected tools cannot dispatch from saved remote proof", async () => {
+  const f = await preparationFixture(() => "");
+  await writeFile(
+    join(f.root, "tickets.json"),
+    JSON.stringify([
+      { id: "A", brief: "Published prerequisite", after: [] },
+      { id: "B", brief: "Dependent", after: ["A"] },
+    ]),
+  );
+  f.git("commit", "-qam", "add dependent");
+  const revision = f.git("rev-parse", "HEAD");
+  const owner = "T-owner";
+  const worker = "T-prepared";
+  f.host.remoteMonitoring = {
+    repository: "fixture/disposable",
+    async ci() {
+      return quality(revision, "pending", 2);
+    },
+    async subscription() {
+      return "watch-1";
+    },
+    async subscribe() {
+      throw new Error("Watch already exists");
+    },
+  };
+  const engine = createFactory(f.root, f.host, openStore);
+  const storage = openPersistence(engine.directory, []);
+  storage.commit(
+    {
+      enabled: true,
+      owner,
+      runs: {
+        A: { kind: "done", revision, attempt: 1, insight: "", thread: worker },
+      },
+      publications: {
+        A: {
+          repository: "fixture/disposable",
+          branch: "release",
+          revision,
+          attempt: 1,
+          worker,
+          coordinator: owner,
+          ci: {
+            available: true,
+            coverage: { status: "watching", subscription: "watch-1" },
+            checks: quality(revision, "passed").checks,
+          },
+        },
+      },
+    },
+    "factory",
+    "fixture",
+    "Saved green evidence from the previous attempt",
+  );
+  storage.close();
+  expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+  const refreshed = await f.factory().tick("reconcile", owner);
+  expect(refreshed.runs.B).toBeUndefined();
+  expect(refreshed.publications?.A?.ci.checks?.[0]).toMatchObject({
+    attempt: 2,
+    status: "pending",
+  });
+});
+
+test.each(["explicit creation", "pre-push intent", "setup retry"])(
+  "%s holds the dependent until remote proof is available",
+  async (scenario) => {
+    const intentOnly = scenario === "pre-push intent";
+    const f = await preparationFixture((root) =>
+      scenario === "setup retry"
+        ? `test -f '${root}/.git/setup-ready' && `
+        : "",
+    );
+    await writeFile(
+      join(f.root, "tickets.json"),
+      JSON.stringify([
+        { id: "A", brief: "Published prerequisite", after: [] },
+        { id: "B", brief: "Dependent", after: ["A"] },
+      ]),
+    );
+    f.git("commit", "-qam", "add dependent");
+    const revision = f.git("rev-parse", "HEAD");
+    const owner = "T-owner";
+    const worker = "T-prepared";
+    const repository = "fixture/disposable";
+    let checks = quality(revision, "pending", 2);
+    f.host.remoteMonitoring = {
+      repository,
+      async ci() {
+        return checks;
+      },
+      async subscription() {
+        return "watch-1";
+      },
+      async subscribe() {
+        throw new Error("Watch already exists");
+      },
+    };
+    const engine = createFactory(f.root, f.host, openStore);
+    const storage = openPersistence(engine.directory, []);
+    storage.commit(
+      {
+        enabled: true,
+        owner,
+        runs: {
+          A: {
+            kind: "done",
+            revision,
+            attempt: 1,
+            insight: "Published prerequisite completed",
+            thread: worker,
+          },
+        },
+        ...(!intentOnly && {
+          publications: {
+            A: {
+              repository,
+              branch: "release",
+              revision,
+              attempt: 1,
+              worker,
+              coordinator: owner,
+              ci: {
+                available: true,
+                coverage: { status: "watching", subscription: "watch-1" },
+                checks: quality(revision, "passed").checks,
+              },
+            },
+          },
+        }),
+      },
+      "factory",
+      "fixture",
+      "Saved green evidence from the previous attempt",
+    );
+    storage.close();
+    async function provePreparedPublication() {
+      await engine.recordPublication(
+        { ticket: "A", branch: "release", revision },
+        owner,
+        f.tools,
+        "prepare-publication",
+      );
+      f.git("remote", "add", "origin", f.root);
+      // Push for real, then construct a new coordinator before recording the remote tip.
+      f.git("push", "origin", "HEAD:refs/heads/release");
+      const resumed = await f.factory().tick("reconcile", owner);
+      expect(resumed.runs.B).toBeUndefined();
+      expect(resumed.publications?.A?.pending).toBe("push");
+      const recorded = await f
+        .factory()
+        .recordPublication(
+          { ticket: "A", branch: "release", revision },
+          owner,
+          f.tools,
+        );
+      expect(recorded.publications?.A?.pending).toBeUndefined();
+      expect(recorded.publications?.A?.ci.checks?.[0]?.status).toBe("pending");
+      checks = quality(revision, "passed", 2);
+      const branchOnly = { ticket: "A", branch: "release", revision };
+      const green = await engine.recordPublication(branchOnly, owner, f.tools);
+      expect(fullyVerified(green.runs.A, green.publications?.A)).toBe(true);
+      await engine.recordPublication(
+        branchOnly,
+        owner,
+        f.tools,
+        "prepare-publication",
+      );
+      await rejects(
+        engine.recordPublication(branchOnly, owner, f.tools),
+        /requires a pull request/,
+      );
+      expect(
+        (await f.factory().tick("reconcile", owner)).runs.B,
+      ).toBeUndefined();
+    }
+    if (intentOnly) return provePreparedPublication();
+    if (scenario === "setup retry") {
+      checks = quality(revision, "passed", 1);
+      const parked = await f.factory().tick("reconcile", owner);
+      expect(parked.runs.B?.kind).toBe("preparation-failed");
+      await writeFile(join(f.root, ".git/setup-ready"), "ready");
+      checks = quality(revision, "pending", 2);
+      await rejects(
+        f.factory().tick("retry-setup", owner),
+        /No preparation to retry/,
+      );
+      expect(factoryStatus(engine.directory).runs.B).toEqual(parked.runs.B);
+      return;
+    }
+    await rejects(
+      engine.tick(
+        "reconcile",
+        owner,
+        undefined,
+        undefined,
+        f.tools,
+        undefined,
+        undefined,
+        { ticket: "B", role: "worker" },
+      ),
+      /Native worker dispatch is held/,
+    );
+    expect(
+      (await engine.tick("status")).publications?.A?.ci.checks?.[0]?.status,
+    ).toBe("pending");
+  },
+);
+
+test.each(["prepared", "no watch", "ended watch"])(
+  "a merged PR retains exact-head proof after ownership transfers (%s)",
+  async (scenario) => {
+    const f = await preparationFixture(() => "");
+    const branch = f.git("branch", "--show-current");
+    const base = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-qb", "release");
+    await writeFile(join(f.root, "result.txt"), "published\n");
+    f.git("add", "result.txt");
+    f.git("commit", "-qm", "published change");
+    const revision = f.git("rev-parse", "HEAD");
+    f.git("checkout", "-q", branch);
+    f.git("merge", "--no-ff", "-qm", "merge change", "release");
+    const commit = f.git("rev-parse", "HEAD");
+    f.git("remote", "add", "origin", f.root);
+    f.git("update-ref", `refs/remotes/origin/${branch}`, commit);
+    f.git("branch", `--set-upstream-to=origin/${branch}`, branch);
+    const repository = "fixture/disposable";
+    const owner = "T-owner";
+    const worker = "T-prepared";
+    const engine = f.factory();
+    const storage = openPersistence(engine.directory, []);
+    storage.commit(
+      {
+        enabled: false,
+        owner,
+        runs: {
+          A: {
+            kind: "done",
+            revision,
+            acceptedBase: base,
+            attempt: 1,
+            insight: "",
+            thread: worker,
+          },
+        },
+        publications: {
+          A: {
+            repository,
+            branch: "release",
+            revision,
+            attempt: 1,
+            worker,
+            coordinator: owner,
+            ci: { available: false, coverage: { status: "absent" } },
+            ...(scenario === "prepared"
+              ? { pending: "pr" }
+              : {
+                  review: {
+                    pr: 7,
+                    available: false,
+                    coverage: {
+                      status: "unavailable",
+                      subscription:
+                        scenario === "ended watch" ? "ended-watch" : undefined,
+                    },
+                  },
+                }),
+          },
+        },
+      },
+      "factory",
+      "fixture",
+      "Watch ended when GitHub merged the PR",
+    );
+    storage.close();
+    f.git(
+      "remote",
+      "set-url",
+      "origin",
+      `https://github.com/${repository}.git`,
+    );
+    let badRollup = scenario === "prepared";
+    let redRollup = scenario === "no watch";
+    let changedIdentity = false;
+    f.host.readPullRequest = (pr) => {
+      const check = {
+        id: "quality-id",
+        __typename: "CheckRun",
+        name: "quality",
+        status: "COMPLETED",
+        conclusion: redRollup ? "FAILURE" : "SUCCESS",
+      };
+      const nodes = badRollup ? [check, check] : [check];
+      const contexts = {
+        nodes,
+        totalCount: nodes.length,
+        pageInfo: { hasNextPage: false, endCursor: "last" },
+      };
+      const pullRequest = {
+        state: "MERGED",
+        headRefOid: revision,
+        mergeCommit: { oid: commit },
+        commits: {
+          nodes: [
+            { commit: { oid: revision, statusCheckRollup: { contexts } } },
+          ],
+        },
+      };
+      const page = (value: typeof pullRequest) => ({
+        data: { repository: { pullRequest: value } },
+      });
+      const pages = [page(pullRequest)];
+      if (changedIdentity) {
+        contexts.pageInfo.hasNextPage = true;
+        pages.push(page({ ...pullRequest, headRefOid: base }));
+      }
+      return readPullRequest(f.root, pr, () => JSON.stringify(pages));
+    };
+    let status: "failed" | "passed" = "failed";
+    let ciAttempt = 2;
+    let rerun = scenario === "ended watch";
+    f.host.remoteMonitoring = {
+      repository,
+      async ci() {
+        return quality(revision, status, ciAttempt);
+      },
+      async review(_pr, merged) {
+        if (!merged) throw new Error("PR is closed");
+        if (rerun) {
+          rerun = false;
+          ciAttempt++;
+          status = "failed";
+        }
+        return { revision, finding: null };
+      },
+      async subscription() {
+        return null;
+      },
+      async subscribe() {
+        throw new Error("Ended watches must not be replaced");
+      },
+    };
+    const input = { ticket: "A", pr: 7, commit };
+    f.host.state = async () => "idle";
+    await engine.handoff(
+      { owner, decision: "Take over after merge" },
+      "T-new",
+      f.tools,
+    );
+    const refusal = {
+      prepared: /Duplicate check ID/,
+      "no watch": /Check quality is not green/,
+      "ended watch": /green checks/,
+    };
+    async function verifyIdentityBeforeObserving() {
+      if (!badRollup) return;
+      changedIdentity = true;
+      const before = factoryStatus(engine.directory).publications?.A;
+      await rejects(
+        engine.recordMerge(input, "T-new"),
+        /identity changed during pagination/,
+      );
+      expect(factoryStatus(engine.directory).publications?.A).toEqual(before);
+      changedIdentity = false;
+    }
+    await verifyIdentityBeforeObserving();
+    await rejects(engine.recordMerge(input, "T-new"), refusal[scenario]);
+    badRollup = false;
+    redRollup = false;
+    status = "passed";
+    ciAttempt = 1;
+    await rejects(f.factory().recordMerge(input, "T-new"), /green checks/);
+    expect(
+      factoryStatus(engine.directory).publications?.A?.ci.checks?.[0],
+    ).toMatchObject({ attempt: 2, status: "failed" });
+    ciAttempt = 3;
+    if (rerun) {
+      await rejects(engine.recordMerge(input, "T-new"), /green checks/);
+      expect(
+        factoryStatus(engine.directory).publications?.A?.ci.checks?.[0],
+      ).toMatchObject({ attempt: 4, status: "failed" });
+      ciAttempt = 5;
+      status = "passed";
+    }
+    const recorded = await engine.recordMerge(input, "T-new");
+    expect(recorded.runs.A).toMatchObject({
+      merge: { pr: 7, commit, evidence: { monitoredRepository: repository } },
+    });
+    const moved = await engine.handoff(
+      { owner: "T-new", decision: "Take over recorded merge" },
+      "T-next",
+      f.tools,
+    );
+    expect(moved.publications?.A).toEqual(recorded.publications?.A);
+    expect(fullyVerified(moved.runs.A, moved.publications?.A)).toBe(true);
+  },
+);
 
 test("current remote findings return to the original worker and a repair needs fresh CI", async () => {
   const f = await preparationFixture(() => "");

@@ -888,7 +888,7 @@ function projectPublication(
   return {
     ...row,
     publication: {
-      status: "published",
+      status: publication.pending ? "pending" : "published",
       revision: publication.revision,
       ci: ciStatus(publication.ci),
       ciCoverage: publication.ci.coverage.status,

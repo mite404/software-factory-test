@@ -1,4 +1,7 @@
+import type { PluginTools } from "@ampcode/plugin";
 import type { ThreadID } from "./persistence";
+
+type MonitoringTools = PluginTools & { isConnected?(): boolean };
 
 type Coverage = {
   status: "unavailable" | "absent" | "watching";
@@ -24,6 +27,7 @@ export type Publication = {
   attempt: number;
   worker: ThreadID;
   coordinator: ThreadID;
+  pending?: "push" | "pr";
   ci: CI;
   review?: {
     pr: number;
@@ -46,11 +50,18 @@ export type RemoteMonitoring = {
     revision: string,
   ): Promise<{ revision: string; required: string[]; checks: Check[] }>;
   /** Read current actionable review evidence for the exact head. @throws On unavailable evidence. */
-  review?(pr: number): Promise<{ revision: string; finding: string | null }>;
+  review?(
+    pr: number,
+    merged?: boolean,
+  ): Promise<{ revision: string; finding: string | null }>;
   /** Find matching, active coverage. Null proves absence, not an ambiguous or failed read. */
-  subscription(target: Target): Promise<string | null>;
+  subscription(
+    target: Target,
+    tools?: MonitoringTools,
+    recover?: boolean,
+  ): Promise<string | null>;
   /** Register one target. The caller confirms the result through subscription(). */
-  subscribe(target: Target): Promise<void>;
+  subscribe(target: Target, tools?: MonitoringTools): Promise<void>;
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -72,19 +83,294 @@ const slug = /^[\w-]+\/[\w.-]+$/;
 const branchName = /^[\w./-]+$/;
 const identifier = /^[\w:./-]{1,200}$/;
 
+function matchingWatch(
+  row: Record<string, unknown>,
+  repository: string,
+  target: Target,
+) {
+  if (
+    row.repository !== repository ||
+    row.thread !== target.coordinator ||
+    row.filter_kind !== target.kind
+  )
+    return false;
+  if (target.kind === "pr-comments") return row.pr_number === target.pr;
+  return (
+    row.commit_sha === target.revision &&
+    (row.branch ?? target.branch) === target.branch &&
+    row.ci_event === "workflow_run" &&
+    [row.workflow, row.workflow_file, row.check_name, row.status_context].every(
+      (filter) => filter == null,
+    )
+  );
+}
+
+function enabledWatch(row: Record<string, unknown>) {
+  return (
+    row.enabled === true &&
+    row.waiting_for_reopen === false &&
+    (row.expires_at === null ||
+      (typeof row.expires_at === "string" &&
+        Date.parse(row.expires_at) > Date.now()))
+  );
+}
+
+function connectedMonitoring(tools?: MonitoringTools) {
+  if (!tools || tools.isConnected?.() === false)
+    throw new Error("Amp monitoring tools disconnected");
+  return tools;
+}
+
+function blockedWatchId(rows: Record<string, unknown>[]) {
+  const [row] = rows;
+  if (
+    rows.length === 1 &&
+    row &&
+    enabledWatch(row) &&
+    typeof row.blocked_reason === "string" &&
+    matches(row.subscription_id, identifier)
+  )
+    return row.subscription_id;
+}
+
+/** Bind monitoring to the coordinator's existing Amp GitHub connection. */
+export function ampSubscriptions(
+  repository: string,
+): Pick<RemoteMonitoring, "subscription" | "subscribe"> {
+  const subscription: RemoteMonitoring["subscription"] = async (
+    target,
+    tools,
+    recover,
+  ) => {
+    const reply = record(
+      await connectedMonitoring(tools).call("amp.list_github_subscriptions", {
+        scope: "this-thread",
+      }),
+    );
+    const rows: unknown = reply.subscriptions;
+    if (!Array.isArray(rows)) throw new Error("Invalid Amp subscription list");
+    const matchesTarget = rows
+      .map(record)
+      .filter((row) => matchingWatch(row, repository, target));
+    if (!matchesTarget.length) return null;
+    const active = matchesTarget.filter(
+      (row) => enabledWatch(row) && row.blocked_reason === null,
+    );
+    const id = active[0]?.subscription_id;
+    const blocked = recover && blockedWatchId(matchesTarget);
+    if (blocked) {
+      await connectedMonitoring(tools).call("amp.update_github_subscription", {
+        subscription_id: blocked,
+        enabled: true,
+      });
+      return subscription(target, tools);
+    }
+    if (active.length !== 1 || !matches(id, identifier))
+      throw new Error("Amp subscription coverage is not uniquely active");
+    return id;
+  };
+  return {
+    subscription,
+    async subscribe(target, tools) {
+      const identity =
+        target.kind === "ci"
+          ? {
+              title: `CI for ${target.revision.slice(0, 7)}`,
+              commit_sha: target.revision,
+            }
+          : {
+              title: `PR #${target.pr} comments and reviews`,
+              pr_number: target.pr,
+            };
+      await connectedMonitoring(tools).call("amp.create_github_subscription", {
+        ...identity,
+        repository,
+        filter_kind: target.kind,
+        destination: "this-thread",
+        thread: target.coordinator,
+      });
+    },
+  };
+}
+
+function completePage(value: unknown, key: string) {
+  const page = record(value);
+  const rows: unknown = page[key];
+  if (!Array.isArray(rows) || page.total_count !== rows.length)
+    throw new Error("Incomplete GitHub Actions evidence");
+  return rows.map(record);
+}
+
+function actionsCheckStatus({
+  status,
+  conclusion,
+}: Record<string, unknown>): Check["status"] {
+  if (status === "completed" && typeof conclusion === "string")
+    return conclusion === "success" ? "passed" : "failed";
+  if (conclusion === null && (status === "queued" || status === "in_progress"))
+    return "pending";
+  throw new Error("Unknown GitHub Actions check status");
+}
+
+function actionsRun(
+  value: Record<string, unknown> | undefined,
+  revision: string,
+) {
+  const { id, run_attempt: attempt, head_sha: head } = value ?? {};
+  if (head !== revision || !positive(id) || !positive(attempt))
+    throw new Error("Invalid exact-commit GitHub Actions run identity");
+  return { id, attempt };
+}
+
+function publicGitHubRequest(url: URL) {
+  return fetch(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: { accept: "application/vnd.github+json" },
+  });
+}
+
+function reviewHead(value: unknown, merged: boolean) {
+  const pull = record(value);
+  const { sha: revision } = record(pull.head);
+  const expected = merged
+    ? pull.state === "closed" && pull.merged === true
+    : pull.state === "open";
+  if (!expected || !matches(revision, sha))
+    throw new Error(merged ? "Missing merged PR head" : "Missing open PR head");
+  return revision;
+}
+
+function latestOwnerFinding(rows: unknown[], revision: string) {
+  const latest = new Map<number, { id: number; state: unknown }>();
+  // GitHub lists reviews chronologically. A comment does not supersede a decision.
+  for (const value of rows) {
+    const { id, state, user, commit_id, author_association } = record(value);
+    if (commit_id !== revision || author_association !== "OWNER") continue;
+    if (!["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(String(state)))
+      continue;
+    const author = record(user).id;
+    if (!positive(id) || !positive(author))
+      throw new Error("Invalid PR review identity");
+    latest.set(author, { id, state });
+  }
+  const findings = [...latest.values()].filter(
+    ({ state }) => state === "CHANGES_REQUESTED",
+  );
+  return findings.length
+    ? String(Math.max(...findings.map(({ id }) => id)))
+    : null;
+}
+
+/** Read formal repository-owner decisions for a public PR's current head.
+ * @throws On incomplete review history, unavailable evidence, or a changed PR head.
+ */
+export function publicPullReview(
+  repository: string,
+  request = publicGitHubRequest,
+) {
+  if (!slug.test(repository) || /\/\.{1,2}$/.test(repository))
+    throw new Error("Invalid public review repository");
+  return async (pr: number, merged = false) => {
+    if (!positive(pr)) throw new Error("Invalid pull request number");
+    const url = `https://api.github.com/repos/${repository}/pulls/${pr}`;
+    async function read(suffix: string): Promise<unknown> {
+      const response = await request(new URL(`${url}${suffix}`));
+      // ponytail: refuse multi-page reviews until a complete paginated snapshot is needed.
+      if (!response.ok || response.headers.get("link")?.includes('rel="next"'))
+        throw new Error("Incomplete GitHub PR review evidence");
+      return response.json();
+    }
+    const revision = reviewHead(await read(""), merged);
+    const reviews = await read("/reviews?per_page=100");
+    if (
+      !Array.isArray(reviews) ||
+      reviewHead(await read(""), merged) !== revision
+    )
+      throw new Error("PR review evidence changed during the read");
+    return { revision, finding: latestOwnerFinding(reviews, revision) };
+  };
+}
+
+/** Read an explicitly named public workflow and its required jobs without credentials.
+ * @throws On invalid configuration, ambiguous runs, or incomplete or stale API evidence.
+ */
+export function publicActionsCI(
+  repository: string,
+  { workflow, required }: { workflow: string; required: string[] },
+  request = publicGitHubRequest,
+): RemoteMonitoring["ci"] {
+  if (
+    !slug.test(repository) ||
+    /\/\.{1,2}$/.test(repository) ||
+    !/^[\w-][\w.-]*\.ya?ml$/.test(workflow) ||
+    !required.length ||
+    new Set(required).size !== required.length ||
+    !required.every((name) => identifier.test(name))
+  )
+    throw new Error("Invalid public Actions monitoring configuration");
+  const base = `https://api.github.com/repos/${repository}`;
+  async function read(path: string): Promise<unknown> {
+    const response = await request(new URL(`${base}/actions/${path}`));
+    if (!response.ok)
+      throw new Error(`GitHub Actions read: ${response.status}`);
+    return response.json();
+  }
+
+  return async (revision) => {
+    if (!sha.test(revision)) throw new Error("Invalid Actions revision");
+    const runs = completePage(
+      await read(
+        `workflows/${workflow}/runs?head_sha=${revision}&per_page=100`,
+      ),
+      "workflow_runs",
+    );
+    if (runs.length !== 1)
+      throw new Error("Expected one workflow run on the exact revision");
+    const { id, attempt } = actionsRun(runs[0], revision);
+
+    const jobs = completePage(
+      await read(`runs/${id}/attempts/${attempt}/jobs?per_page=100`),
+      "jobs",
+    );
+    const checks = jobs.flatMap((job) => {
+      const { name, id: check } = job;
+      if (!matches(name, identifier))
+        throw new Error("Invalid Actions job name");
+      if (!required.includes(name)) return [];
+      if (
+        !positive(check) ||
+        job.run_id !== id ||
+        job.run_attempt !== attempt ||
+        job.head_sha !== revision ||
+        job.check_run_url !== `${base}/check-runs/${check}`
+      )
+        throw new Error("Actions job does not match the exact run attempt");
+      return [
+        { name, id: String(check), attempt, status: actionsCheckStatus(job) },
+      ];
+    });
+    const current = actionsRun(record(await read(`runs/${id}`)), revision);
+    if (current.id !== id || current.attempt !== attempt)
+      throw new Error("GitHub Actions attempt changed during the read");
+    return { revision, required, checks };
+  };
+}
+
 /** Validate a request for a previously published revision, without accepting caller-supplied proof.
  * @throws On invalid ticket, branch, revision or PR identity.
  */
 export function publicationRequest(value: unknown) {
-  const { ticket, branch, revision, pr } = record(value);
+  const { ticket, branch, revision, pr, expectPr } = record(value);
   if (
     !matches(ticket, /^[\w-]+$/) ||
     !matches(branch, branchName) ||
     !matches(revision, sha) ||
-    (pr !== undefined && !positive(pr))
+    (pr !== undefined && !positive(pr)) ||
+    (expectPr !== undefined && typeof expectPr !== "boolean")
   )
     throw new Error("Invalid publication identity");
-  return { ticket, branch, revision, pr };
+  return { ticket, branch, revision, pr, expectPr };
 }
 
 function validCoverage({ status, subscription }: Record<string, unknown>) {
@@ -119,6 +405,17 @@ export function ciStatus(ci: CI) {
     : "pending";
 }
 
+function validReview(value: unknown) {
+  if (value === undefined) return true;
+  const { pr, available, coverage, finding } = record(value);
+  return (
+    positive(pr) &&
+    typeof available === "boolean" &&
+    validCoverage(record(coverage)) &&
+    (finding === undefined || finding === null || matches(finding, identifier))
+  );
+}
+
 /** Refuse malformed persisted delivery and monitoring records. */
 export function validPublication(value: unknown) {
   const {
@@ -128,12 +425,12 @@ export function validPublication(value: unknown) {
     attempt,
     worker,
     coordinator,
+    pending,
     ci,
     review,
     repairHold,
   } = record(value);
   const { available, checks, coverage: ciCoverage } = record(ci);
-  const { pr, available: reviewAvailable, coverage, finding } = record(review);
   return (
     matches(repository, slug) &&
     matches(branch, branchName) &&
@@ -141,17 +438,12 @@ export function validPublication(value: unknown) {
     positive(attempt) &&
     matches(worker, /^T-[\w-]+$/) &&
     matches(coordinator, /^T-[\w-]+$/) &&
+    (pending === undefined || pending === "push" || pending === "pr") &&
     typeof available === "boolean" &&
     validCoverage(record(ciCoverage)) &&
     ((!available && checks === undefined) || validChecks(checks)) &&
     (repairHold === undefined || matches(repairHold, identifier)) &&
-    (review === undefined ||
-      (positive(pr) &&
-        typeof reviewAvailable === "boolean" &&
-        validCoverage(record(coverage)) &&
-        (finding === undefined ||
-          finding === null ||
-          matches(finding, identifier))))
+    validReview(review)
   );
 }
 
@@ -160,12 +452,13 @@ async function coverage(
   target: Target,
   prior: Coverage,
   register: boolean,
+  tools?: MonitoringTools,
 ): Promise<Coverage> {
   try {
-    let subscription = await adapter.subscription(target);
+    let subscription = await adapter.subscription(target, tools, register);
     if (subscription === null && register) {
-      await adapter.subscribe(target);
-      subscription = await adapter.subscription(target);
+      await adapter.subscribe(target, tools);
+      subscription = await adapter.subscription(target, tools);
     }
     if (subscription === null) return { ...prior, status: "absent" };
     if (matches(subscription, identifier))
@@ -231,6 +524,15 @@ async function ciEvidence(adapter: RemoteMonitoring, publication: Publication) {
   return { ci: { ...ci, available: false }, incomplete: false };
 }
 
+/** Read exact-head CI after merge without requiring an active subscription. */
+export async function terminalPublicationCI(
+  adapter: RemoteMonitoring,
+  publication: Publication,
+): Promise<CI> {
+  const { ci } = await ciEvidence(adapter, publication);
+  return ci;
+}
+
 async function reviewFinding(
   adapter: RemoteMonitoring,
   pr: number,
@@ -253,6 +555,7 @@ async function reviewFinding(
 export async function reconcilePublication(
   adapter: RemoteMonitoring,
   publication: Publication,
+  tools?: MonitoringTools,
 ): Promise<Publication> {
   const { coordinator, revision, branch, review } = publication;
   const { ci, incomplete } = await ciEvidence(adapter, publication);
@@ -269,6 +572,7 @@ export async function reconcilePublication(
         { kind: "ci", coordinator, revision, branch },
         ci.coverage,
         needsCoverage,
+        tools,
       ),
     },
     ...(review && {
@@ -284,6 +588,7 @@ export async function reconcilePublication(
           },
           review.coverage,
           true,
+          tools,
         ),
       },
     }),

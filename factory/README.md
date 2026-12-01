@@ -1021,26 +1021,48 @@ versions fail visibly before dispatch. Initialization does not grant execution p
 Default installations still support local execution only. The definition still refuses application
 publishing, and GitHub Actions still runs without Amp credentials or worker hooks.
 
-With a trusted `RemoteMonitoring` adapter, the owning Foreman can use `record-publication` to
-record a revision already present at the exact branch tip on `origin`. With a PR number, the
+With a trusted `RemoteMonitoring` adapter, the owning Foreman calls `prepare-publication` with
+the ticket, branch and revision before any separately authorized push. This holds dependents
+across restart without claiming the push happened. Set `expectPr: true` if this delivery includes
+a PR, and prepare again before opening a PR on an already confirmed direct push. A branch-only
+confirmation cannot clear a PR hold. After pushing, `record-publication` confirms
+the exact branch tip on `origin` and starts monitoring. With a PR number, the
 GitHub reader must also confirm that exact head. This action never pushes or opens a PR. It saves
 publication before attempting either subscription. `GET /api/status` reports `publication` with
 independent CI and PR coverage, and withholds full verification while either is unconfirmed.
+When monitoring is configured, `record-merge` requires a verified publication for that PR and
+rejects a merge whose GitHub head differs from the monitored revision. Local-only installations
+retain the existing merge evidence checks.
 
 Connected owner reconciliation reads remote state rather than trusting event text. An adapter must
 confirm absence before registration and must return only active coverage for the exact target.
+New dependents of an unmerged publication wait for this connected reconciliation before dispatch.
 The CI adapter must return the complete required-check manifest and the latest result per check,
 with a stable ID and ordered attempt. Incomplete, older, or unavailable reads cannot confirm
 verification or erase the last-known result. PR evidence and subscription reads are independent.
 Terminal CI does not need a subscription. After handoff the new owner confirms its own coverage;
 the former owner's coverage is not counted or removed by this capability.
 
+An installation can set `publicActions` to use the coordinator's existing Amp GitHub connection
+for subscriptions and unauthenticated GitHub Actions reads for CI. For this repository the policy
+is `repository: "mite404/software-factory-test"`, `workflow: "ci.yml"`, and
+`required: ["quality"]`. List every required job in that workflow; this option neither discovers
+branch protection nor covers private repositories or checks from other providers. The reader
+requires one workflow run for the exact commit and reads jobs from its current attempt. Ambiguous
+runs, missing required jobs and attempt changes cannot verify the commit. The coordinator reuses
+an active exact-match subscription and reads back newly registered coverage. It does not replace
+a paused watch. It retries setup by ID for a uniquely matched, enabled watch that reports a setup
+blocker, then checks whether the watch is active. The default public review reader uses formal
+change requests from repository owners on the current open PR head. Comments do not trigger repair
+on their own. Incomplete review history leaves review evidence unverified. Installations may
+supply a trusted `RemoteMonitoring.review` reader for a different review policy.
+
 Current failures return to the idle original worker at its intact failed checkpoint. Integration
 may be at that revision or a clean descendant; the existing rebase path reruns local gates.
 A missing, dirty, or otherwise unusable checkpoint holds repair for a later reconcile. The repaired
 revision needs its own remote proof.
 
-The default installer does not supply a live Amp adapter. Disposable Git remotes and controlled
+The default installer does not enable `publicActions`. Disposable Git remotes and controlled
 adapters prove local recovery, not live subscription discovery, registration, or delivery. Do not
 enable rollout before the connected plugin bridge confirms active, paused, and failed subscription
 read-back and exact-check attribution. Subscription registration grants no publishing authority.
