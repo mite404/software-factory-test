@@ -1,9 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { rejects } from "node:assert/strict";
+import * as childProcess from "node:child_process";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { renameSync, symlinkSync } from "node:fs";
+import { readFileSync, renameSync, symlinkSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -598,9 +599,15 @@ test("queue retains ordered step labels and rejects malformed labels", () => {
 
 // A cold `bun` child on a shared CI runner has taken longer than one second to reach its marker.
 async function waitForFile(path: string) {
-  for (let i = 0; i < 2000 && !(await Bun.file(path).exists()); i++)
+  await waitForCondition(() => Bun.file(path).exists());
+}
+
+async function waitForCondition(condition: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 2000; i++) {
+    if (await condition()) return;
     await Bun.sleep(5);
-  expect(await Bun.file(path).exists()).toBe(true);
+  }
+  expect(await condition()).toBe(true);
 }
 
 function waitingSetup(root: string) {
@@ -7054,6 +7061,574 @@ test.each([
       expect(accepted.runs.B).toMatchObject({ kind: "running", base: second });
       expect(ledger.writes.map(({ sha }) => sha)).toEqual([second]);
       expect(messages).toHaveLength(3);
+    }
+  },
+);
+
+const isolatedGateModes = [
+  "advisory probe",
+  "advisory check",
+  "started advisory",
+  "disposable",
+  "stage",
+  "integrity",
+  "cleanup",
+  "restart cleanup",
+] as const;
+type IsolatedGateMode = (typeof isolatedGateModes)[number];
+
+async function isolatedGateFixture(
+  mode: IsolatedGateMode,
+  bookkeeping = openStore,
+) {
+  const f = await preparationFixture(() => "", undefined, bookkeeping);
+  f.host.create = async () => "T-worker";
+  f.host.send = async () => {};
+  const path = join(f.root, ".factory.json");
+  const config = await Bun.file(path).json();
+  delete config.setup;
+  delete config.setupTimeoutMs;
+  config.permissions.scheduleGates = true;
+  config.scheduledGate = { landing: "true", schedule: "*/5 * * * *" };
+  await writeFile(path, JSON.stringify(config));
+  await migrateDefinition(f.root);
+  const yaml = join(f.root, "factory/config/factory.yaml");
+  const definition = Bun.YAML.parse(await readFile(yaml, "utf8"));
+  if (!definition || typeof definition !== "object")
+    throw new Error("Expected definition");
+  Reflect.deleteProperty(definition, "verify");
+  await writeFile(yaml, Bun.YAML.stringify(definition));
+  await writeFile(join(f.root, ".gitignore"), "/hidden/\n");
+  await mkdir(join(f.root, "factory/config/checks"), { recursive: true });
+  await writeFile(
+    join(f.root, "factory/config/checks/required.yaml"),
+    "order: 1\ncommand: 'true'\n",
+  );
+  await writeFile(
+    join(f.root, "factory/config/checks/canary.yaml"),
+    Bun.YAML.stringify({
+      order: 2,
+      command: "true # advisory",
+      required: false,
+      timeoutMs: 120,
+      ...(mode === "advisory probe"
+        ? {
+            capability: {
+              tool: "bash",
+              versionArgs: ["--version"],
+              coverage: ["fixture"],
+            },
+          }
+        : {}),
+    }),
+  );
+  f.git("add", "-A");
+  f.git("commit", "-qm", "schedule isolated fixture");
+  let now = 60_000;
+  const engine = f.factory(() => now);
+  await engine.tick("start");
+  await mkdir(join(f.worktree, "src"));
+  await writeFile(join(f.worktree, "src/value"), "candidate");
+  f.git("-C", f.worktree, "add", "src");
+  f.git("-C", f.worktree, "commit", "-qm", "candidate");
+  const revision = f.git("-C", f.worktree, "rev-parse", "HEAD");
+  await writeFile(
+    join(engine.directory, "A.report.json"),
+    JSON.stringify({
+      kind: "candidate",
+      attempt: 1,
+      revision,
+      insight: "Synthetic fixture",
+    }),
+  );
+  f.host.state = async () => "idle";
+  expect((await engine.tick("reconcile")).runs.A?.fullGate?.status).toBe(
+    "pending",
+  );
+
+  const session = join(engine.directory, "isolated-verifier");
+  const rootfs = join(f.root, ".git", "synthetic-rootfs");
+  await mkdir(join(rootfs, "bin"), { recursive: true });
+  await writeFile(
+    join(rootfs, "bin", "bash"),
+    "fixture: launcher execution is stubbed",
+  );
+  return {
+    f,
+    engine,
+    revision,
+    session,
+    rootfs,
+    due: () => {
+      now = 300_000;
+    },
+  };
+}
+
+const stalledVerifierPhase: Partial<Record<IsolatedGateMode, string>> = {
+  stage: "stage",
+  integrity: "integrity",
+  cleanup: "cleanup",
+  "restart cleanup": "cleanup",
+};
+
+function fixtureLauncher(mode: IsolatedGateMode, config: string) {
+  const started = "echo 42 > container.pid";
+  if (!/advisory|Required executable/.test(config)) return started;
+  switch (mode) {
+    case "started advisory":
+      return `${started}; exec sleep 20`;
+    case "disposable":
+      return `${started}; mkdir -p checkout/hidden/a; chmod 000 checkout/hidden; exit 1`;
+    case "advisory probe":
+    case "advisory check":
+      return "exec sleep 20";
+    default:
+      return started;
+  }
+}
+
+function stallVerifierPhase(mode: IsolatedGateMode, argv: string[]) {
+  const phase = stalledVerifierPhase[mode];
+  return (
+    phase !== undefined &&
+    argv[9] === phase &&
+    (phase !== "cleanup" || argv.at(-1) === "session")
+  );
+}
+
+function stubVerifierProcesses(
+  mode: IsolatedGateMode,
+  session: string,
+  shortenDeadline = true,
+) {
+  const realSpawn = childProcess.spawn;
+  let stalled = false;
+  let injected = false;
+  const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(
+    new Proxy(realSpawn, {
+      apply(target, receiver, args) {
+        const [file, argv, options] = args;
+        if (file !== "/bin/bash" || !Array.isArray(argv))
+          return Reflect.apply(target, receiver, args);
+        if (!injected && stallVerifierPhase(mode, argv)) {
+          injected = true;
+          stalled = true;
+          return realSpawn(
+            file,
+            [...argv.slice(0, 5), "/bin/sleep", "20"],
+            options,
+          );
+        }
+        if (!argv.includes("/usr/bin/unshare"))
+          return Reflect.apply(target, receiver, args);
+        const body = fixtureLauncher(
+          mode,
+          readFileSync(join(session, "config.json"), "utf8"),
+        );
+        return realSpawn(
+          file,
+          [...argv.slice(0, 5), "/bin/bash", "-c", body],
+          options,
+        );
+      },
+    }),
+  );
+  const realTimer = globalThis.setTimeout;
+  const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+    new Proxy(realTimer, {
+      apply(target, receiver, args) {
+        if (shortenDeadline && stalled && args[1] === 30_000) {
+          stalled = false;
+          args[1] = 300;
+        }
+        return Reflect.apply(target, receiver, args);
+      },
+    }),
+  );
+  return () => {
+    timerSpy.mockRestore();
+    spawnSpy.mockRestore();
+  };
+}
+
+async function assertVerifierCleanupRecovery(
+  fixture: Awaited<ReturnType<typeof preparationFixture>>,
+  session: string,
+  directory: string,
+) {
+  const failures = () =>
+    factoryEvents(directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    );
+  await mkdir(session);
+  const { kill, signals } = holdVerifierKill();
+  let pid: number | undefined;
+  let retired: string | undefined;
+  try {
+    await fixture.factory(() => 300_000).tick("pause");
+    await waitForCondition(() => failures()?.length === 1);
+    expect(failures()).toHaveLength(1);
+    const entries = await readdir(directory);
+    expect(entries).not.toContain("isolated-verifier");
+    retired = entries.find((name) =>
+      name.startsWith("isolated-verifier-retired-"),
+    );
+    if (!retired) throw new Error("Missing retired cleanup session");
+    const marker = join(directory, retired, "supervisor");
+    const owner = await readFile(marker, "utf8");
+    pid = Number(owner.split(" ")[0]);
+    expect(kill(-pid, 0)).toBe(true);
+    await fixture.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+    expect(await readdir(directory)).not.toContain("isolated-verifier");
+  } finally {
+    signals.mockRestore();
+    if (pid) {
+      kill(-pid, "SIGKILL");
+      await waitForGateExit(pid);
+    }
+  }
+  await waitForCondition(async () => {
+    await fixture.factory(() => 300_000).tick("pause");
+    return !(await readdir(directory)).includes(retired!);
+  });
+  expect(failures()).toHaveLength(1);
+}
+
+function holdVerifierKill() {
+  const kill = process.kill.bind(process);
+  const signals = spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (signal === "SIGKILL") return true;
+    return kill(pid, signal);
+  });
+  return { kill, signals };
+}
+
+test("isolated phase deadline settles before close and retains the active supervisor", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { engine, f, session, rootfs, revision, due } =
+    await isolatedGateFixture("stage");
+  const restore = stubVerifierProcesses("stage", session);
+  const { kill, signals } = holdVerifierKill();
+  const previous = process.env.FACTORY_VERIFIER_ROOTFS;
+  process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+  due();
+  const checking = engine.tick("reconcile");
+  try {
+    const state = await Promise.race([
+      checking,
+      Bun.sleep(1500).then(() => null),
+    ]);
+    if (!state) throw new Error("Phase deadline waited for child close");
+    assertIsolatedGateProof(engine.directory, revision, "stage", state);
+    const marker = join(session, "supervisor");
+    const owner = await readFile(marker, "utf8");
+    await f.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+  } finally {
+    const owner = await readFile(join(session, "supervisor"), "utf8").catch(
+      () => "",
+    );
+    if (owner) {
+      const pid = Number(owner.split(" ")[0]);
+      kill(-pid, "SIGKILL");
+      await waitForGateExit(pid);
+    }
+    await checking;
+    signals.mockRestore();
+    restore();
+    if (previous === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+    else process.env.FACTORY_VERIFIER_ROOTFS = previous;
+  }
+  await f.factory(() => 300_000).tick("pause");
+  expect(await readdir(engine.directory)).not.toContain("isolated-verifier");
+});
+
+test("isolated verifier restart drains retired cleanup without delaying a due gate", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { f, session, engine, revision, rootfs, due } =
+    await isolatedGateFixture("restart cleanup");
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  const marker = join(retired, "supervisor");
+  await mkdir(join(retired, "checkout"), { recursive: true });
+  const restore = stubVerifierProcesses("restart cleanup", session, false);
+  const saved = process.env.FACTORY_VERIFIER_ROOTFS;
+  process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+  due();
+  const gate = engine.tick("reconcile");
+  let pid: number | undefined;
+  try {
+    await waitForFile(marker);
+    const owner = await readFile(marker, "utf8");
+    pid = Number(owner.split(" ")[0]);
+    const state = await Promise.race([gate, Bun.sleep(2_000).then(() => null)]);
+    expect(state?.runs.A?.fullGate?.status).toBe("passed");
+    expect(factoryEvidence(engine.directory, "A")).toContainEqual(
+      expect.objectContaining({
+        kind: "gate",
+        revision,
+        outcome: "gate-passed",
+      }),
+    );
+    await f.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+    expect(process.kill(-pid, 0)).toBe(true);
+  } finally {
+    if (pid) process.kill(-pid, "SIGKILL");
+    await gate;
+    await waitForCondition(async () => {
+      await f.factory(() => 300_000).tick("pause");
+      return !(await readdir(engine.directory)).includes(
+        retired.split("/").at(-1)!,
+      );
+    });
+    restore();
+    if (saved === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+    else process.env.FACTORY_VERIFIER_ROOTFS = saved;
+  }
+});
+
+test("isolated verifier records an unchanged retired cleanup failure only once", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { f, session, engine } = await isolatedGateFixture("restart cleanup");
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  await mkdir(retired);
+  await writeFile(join(retired, "supervisor"), "not a process identity");
+  await f.factory(() => 300_000).tick("pause");
+  const failures = () =>
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    );
+  await waitForCondition(() => failures()?.length === 1);
+  for (let i = 0; i < 3; i++) await f.factory(() => 300_000).tick("pause");
+  // Repair the fixture and let recovery settle before counting all recorded failures.
+  await writeFile(
+    join(retired, "supervisor"),
+    `${process.pid} different-boot:1`,
+  );
+  await mkdir(join(retired, "checkout"));
+  await waitForCondition(async () => {
+    await f.factory(() => 300_000).tick("pause");
+    return !(await readdir(engine.directory)).includes(
+      retired.split("/").at(-1)!,
+    );
+  });
+  expect(failures()).toHaveLength(1);
+});
+
+function cleanupBookkeeping(handoffToExternal = true) {
+  const externalPid = 4242;
+  let owner: number | undefined;
+  const counts = { requested: 0, closed: 0, rejectedBy: 0 };
+  const hold = Promise.withResolvers<void>();
+  let holdRequest = 0;
+  const open = (): Bookkeeping => {
+    let request = 0;
+    return {
+      ...openStore(),
+      async init() {
+        request = ++counts.requested;
+        if (owner !== undefined) {
+          counts.rejectedBy = owner;
+          throw new Error(`store lock held by pid ${owner}`);
+        }
+        owner = request;
+      },
+      async close() {
+        if (owner !== request) return;
+        if (request === holdRequest) {
+          await hold.promise;
+          owner = handoffToExternal ? externalPid : undefined;
+        } else owner = undefined;
+        counts.closed++;
+      },
+    };
+  };
+  return {
+    open,
+    counts,
+    holdCurrent: () => {
+      if (!holdRequest) holdRequest = counts.requested;
+    },
+    holdAfterNextTick: () => {
+      holdRequest = counts.requested + 2;
+    },
+    release: () => hold.resolve(),
+    releaseExternal: () => {
+      if (owner === externalPid) owner = undefined;
+    },
+    externalPid,
+  };
+}
+
+test.each(["invalid supervisor", "missing flock"] as const)(
+  "isolated verifier writes %s diagnostics under the bookkeeping lock",
+  async (failure) => {
+    if (process.platform !== "linux" || process.getuid?.() === 0) return;
+    const bookkeeping = cleanupBookkeeping();
+    const { engine, session, due, revision } = await isolatedGateFixture(
+      "restart cleanup",
+      bookkeeping.open,
+    );
+    const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+    await mkdir(retired);
+    await writeFile(join(retired, "supervisor"), "not a process identity");
+    let foreground = 0;
+    const realSpawn = childProcess.spawn;
+    const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(
+      new Proxy(realSpawn, {
+        apply(target, receiver, args) {
+          if (args[0] === "/usr/bin/flock") {
+            foreground ||= bookkeeping.counts.requested;
+            bookkeeping.holdCurrent();
+            if (failure === "missing flock")
+              args[0] = join(retired, "missing-flock");
+          }
+          return Reflect.apply(target, receiver, args);
+        },
+      }),
+    );
+    const failures = () =>
+      factoryEvents(engine.directory)?.filter(
+        ({ action }) => action === "verifier-cleanup-failed",
+      ) ?? [];
+    due();
+    const gate = engine.tick("reconcile");
+    try {
+      const { counts, externalPid } = bookkeeping;
+      await waitForCondition(() => foreground > 0);
+      expect(failures()).toHaveLength(0);
+      await waitForCondition(
+        () =>
+          factoryEvidence(engine.directory, "A")?.some(
+            (item) =>
+              item.kind === "gate" &&
+              item.revision === revision &&
+              item.outcome === "gate-passed",
+          ) === true,
+      );
+      expect(counts.requested).toBe(foreground);
+      bookkeeping.release();
+      await gate;
+      await waitForCondition(() => counts.rejectedBy === externalPid);
+      expect(
+        spawnSync("/usr/bin/flock", ["-n", retired, "/bin/true"]).status,
+      ).toBe(0);
+      expect(failures()).toHaveLength(0);
+      const beforeWrite = counts.closed;
+      bookkeeping.releaseExternal();
+      await waitForCondition(() => counts.closed > beforeWrite);
+      expect(failures()).toHaveLength(1);
+      expect(failures()[0]?.detail).toContain(
+        failure === "missing flock"
+          ? "ENOENT"
+          : "Invalid isolated verifier process identity",
+      );
+
+      const beforeRetry = bookkeeping.counts.closed;
+      await engine.tick("pause");
+      await waitForCondition(
+        () => bookkeeping.counts.closed >= beforeRetry + 2,
+      );
+      expect(failures()).toHaveLength(1);
+    } finally {
+      bookkeeping.release();
+      await gate;
+      bookkeeping.releaseExternal();
+      spawnSpy.mockRestore();
+    }
+  },
+  15_000,
+);
+
+test("isolated verifier diagnostic writer releases bookkeeping before a later tick acquires it", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const bookkeeping = cleanupBookkeeping(false);
+  const { engine, session } = await isolatedGateFixture(
+    "restart cleanup",
+    bookkeeping.open,
+  );
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  await mkdir(retired);
+  await writeFile(join(retired, "supervisor"), "not a process identity");
+  const failures = () =>
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    ) ?? [];
+  bookkeeping.holdAfterNextTick();
+  let foreground: Promise<State> | undefined;
+  try {
+    await engine.tick("pause");
+    await waitForCondition(() => failures().length === 1);
+    const writer = bookkeeping.counts.requested;
+    expect(bookkeeping.counts.closed).toBe(writer - 1);
+
+    foreground = engine.tick("pause");
+    // Keep the writer acquired while the later tick would otherwise try the lock.
+    await Promise.race([foreground, Bun.sleep(750)]);
+    expect(bookkeeping.counts.requested).toBe(writer);
+    bookkeeping.release();
+    expect(await foreground).toMatchObject({ enabled: false });
+    await waitForCondition(() => bookkeeping.counts.closed >= writer + 2);
+    expect(failures()).toHaveLength(1);
+  } finally {
+    bookkeeping.release();
+    await foreground?.catch(() => {});
+  }
+});
+
+function assertIsolatedGateProof(
+  directory: string,
+  revision: string,
+  mode: IsolatedGateMode,
+  state: State,
+) {
+  const proof = factoryEvidence(directory, "A")?.find(
+    ({ kind }) => kind === "gate",
+  );
+  if (!proof) throw new Error("Missing gate proof");
+  expect(proof.revision).toBe(revision);
+  const passed = ["started advisory", "disposable"].includes(mode);
+  expect(state.runs.A).toMatchObject({
+    fullGate: { status: passed ? "passed" : "failed" },
+  });
+  if (mode !== "disposable")
+    expect(evidenceContent(directory, "A", proof.sha256)).toContain(
+      "timed out",
+    );
+  expect(proof.outcome).toBe(passed ? "gate-passed" : "gate-not-run");
+}
+
+test.each(isolatedGateModes)(
+  "isolated native full gate handles %s",
+  async (mode) => {
+    if (process.platform !== "linux" || process.getuid?.() === 0) return;
+    const { f, engine, revision, session, rootfs, due } =
+      await isolatedGateFixture(mode);
+    const saved = process.env.FACTORY_VERIFIER_ROOTFS;
+    process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+    const restoreProcesses = stubVerifierProcesses(mode, session);
+    try {
+      due();
+      if (mode === "restart cleanup") {
+        await assertVerifierCleanupRecovery(f, session, engine.directory);
+        return;
+      }
+      assertIsolatedGateProof(
+        engine.directory,
+        revision,
+        mode,
+        await engine.tick("reconcile"),
+      );
+      expect(
+        (await readdir(engine.directory)).includes("isolated-verifier"),
+      ).toBe(["stage", "integrity"].includes(mode));
+    } finally {
+      restoreProcesses();
+      if (saved === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+      else process.env.FACTORY_VERIFIER_ROOTFS = saved;
+      await chmod(join(session, "checkout", "hidden"), 0o700).catch(() => {});
     }
   },
 );
