@@ -42,14 +42,16 @@ import pr103 from "./fixtures/pr103-live.json";
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 
-test("usage collection requires the owning Foreman and a human approval for one thread", async () => {
+test("usage collection stays unavailable without verifier isolation", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-plugin-usage-"));
   let dispose = () => {};
   let execute!: (
     input: Record<string, unknown>,
     ctx: PluginToolContext,
   ) => Promise<string>;
-  const requests: Request[] = [];
+  const request = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Unexpected usage request"),
+  );
   try {
     git(root, "init", "-q");
     const directory = join(root, ".git/factory");
@@ -80,147 +82,21 @@ test("usage collection requires the owning Foreman and a human approval for one 
       } as unknown as PluginAPI,
       root,
       openStore,
-      {
-        usageToken: () => "fixture-token",
-        usageOperator: "operator-fixture",
-        usageFetch: async (url, init) => {
-          requests.push(new Request(url, init));
-          if (url.endsWith("/T-child/usage"))
-            return Response.json({
-              threadID: "T-child",
-              subThreadIDs: [],
-              usage: 0.375,
-              orbUsage: 0.125,
-              toolUsage: 0,
-              estimatedProviderCostAtListPriceUSD: 0,
-              orbs: [],
-              tools: [],
-              models: [],
-              ignored: "never retain this",
-            });
-          return Response.json({ error: "never echo this" }, { status: 404 });
-        },
-      },
     );
-    const request = { action: "collect-usage", thread: "T-owner" };
-    const context = (
-      id: string,
-      approved: boolean,
-      responder = "operator-fixture",
-    ) =>
-      ({
-        thread: { id },
-        ui: {
-          async confirm(
-            options: PluginConfirmOptions & {
-              onAnswered?(answer: {
-                responder: { userID: string } | undefined;
-              }): void;
-            },
-          ) {
-            expect(options.requireHuman).toBe(true);
-            options.onAnswered?.({
-              responder: responder ? { userID: responder } : undefined,
-            });
-            return approved;
-          },
-        },
-      }) as unknown as PluginToolContext;
-    await rejects(
-      execute(request, context("T-worker", true)),
-      /owning Foreman/,
-    );
-    await rejects(
-      execute(request, context("T-owner", false)),
-      /human confirmation/,
-    );
-    await rejects(
-      execute(request, context("T-owner", true, "contributor-fixture")),
-      /authorized operator/,
-    );
-    await rejects(
-      execute(request, context("T-owner", true, "")),
-      /authorized operator/,
-    );
-    await rejects(
-      execute({ ...request, thread: "T-outside" }, context("T-owner", true)),
-      /native factory thread/,
-    );
-    expect(requests).toHaveLength(0);
+    const owner = { thread: { id: "T-owner" } } as unknown as PluginToolContext;
     const stateBefore = await readFile(join(directory, "state.sqlite"));
-    const collected = await execute(request, context("T-owner", true));
-    expect(JSON.parse(collected)).toEqual({ retained: true });
-    expect(
-      requests.map((req) => [
-        req.method,
-        req.url,
-        req.headers.get("authorization"),
-      ]),
-    ).toEqual([
-      [
-        "GET",
-        "https://ampcode.com/api/v2/threads/T-owner/usage",
-        "Bearer fixture-token",
-      ],
-    ]);
-    expect(
-      JSON.parse(
-        await execute(
-          { ...request, thread: "T-child" },
-          context("T-owner", true),
-        ),
-      ),
-    ).toEqual({ retained: true });
+    await rejects(
+      execute({ action: "collect-usage", thread: "T-child" }, owner),
+      /usage collection unavailable/i,
+    );
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(join(directory, "usage.sqlite"))).toBe(false);
     expect(await readFile(join(directory, "state.sqlite"))).toEqual(
       stateBefore,
     );
-    await rejects(
-      execute({ action: "usage-report" }, context("T-owner", true)),
-      /Unknown action/,
-    );
-    const report = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [
-          join(import.meta.dir, "usage-report.ts"),
-          "2020-01-01T00:00:00.000Z",
-          "2099-01-01T00:00:00.000Z",
-        ],
-        { cwd: root, encoding: "utf8" },
-      ),
-    );
-    expect(report.threads).toMatchObject([
-      {
-        thread: "T-child",
-        attribution: { kind: "ticket", ticket: "A" },
-        segments: [{ lastObserved: { result: { usage: { usage: 0.375 } } } }],
-        ampUsd: null,
-      },
-      {
-        thread: "T-owner",
-        segments: [{ latest: { kind: "missing-or-expired" } }],
-        ampUsd: null,
-      },
-    ]);
-    expect(JSON.stringify(report)).not.toContain("never retain this");
-    expect(JSON.stringify(report)).not.toContain("never echo this");
-    expect(
-      (await Bun.file(join(directory, "usage.sqlite")).stat()).mode & 0o777,
-    ).toBe(0o600);
-    const dashboard = startDashboard({ root, port: 0 });
-    try {
-      const before = await readFile(join(directory, "state.sqlite"));
-      const publicReport = await fetch(
-        `http://localhost:${dashboard.port}/api/effectiveness`,
-      );
-      expect(publicReport.status).toBe(200);
-      expect(await publicReport.text()).not.toContain("missing-or-expired");
-      expect(await readFile(join(directory, "state.sqlite"))).toEqual(before);
-      expect(requests).toHaveLength(2);
-    } finally {
-      await dashboard.stop(true);
-    }
+    await rejects(execute({ action: "usage-report" }, owner), /Unknown action/);
   } finally {
+    request.mockRestore();
     dispose();
     await rm(root, { recursive: true, force: true });
   }

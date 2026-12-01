@@ -1,6 +1,6 @@
 import type { Run, State, ThreadID } from "./persistence";
 
-export const usageSource = "amp-external-v2-thread-lifetime";
+const usageSource = "amp-external-v2-thread-lifetime";
 export const usageMembershipActions = [
   "started",
   "created",
@@ -118,67 +118,6 @@ export function parseThreadUsage(thread: ThreadID, value: unknown) {
       ),
     })),
   };
-}
-
-/** Decode retained records with the same payload rules used on import. @throws On invalid storage. */
-export function parseUsageResult(
-  thread: ThreadID,
-  value: unknown,
-): UsageResult {
-  const result = object(value);
-  switch (result.kind) {
-    case "observed":
-      return {
-        kind: "observed",
-        usage: parseThreadUsage(thread, result.usage),
-      };
-    case "missing-or-expired":
-    case "inaccessible":
-    case "unavailable":
-    case "invalid-response":
-      return { kind: result.kind };
-    default:
-      throw new Error("Invalid retained usage result");
-  }
-}
-
-/** Read only the approved thread. Do not follow redirects, retry, or retain response errors. */
-export async function fetchThreadUsage(
-  thread: ThreadID,
-  token: string,
-  request: (url: string, init: RequestInit) => Promise<Response>,
-  signal?: AbortSignal,
-): Promise<UsageResult> {
-  let response: Response;
-  try {
-    response = await request(
-      `https://ampcode.com/api/v2/threads/${encodeURIComponent(thread)}/usage`,
-      {
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: "application/json",
-        },
-        redirect: "error",
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-          : AbortSignal.timeout(30_000),
-      },
-    );
-  } catch {
-    return { kind: "unavailable" };
-  }
-  if (response.status === 404) return { kind: "missing-or-expired" };
-  if (response.status === 401 || response.status === 403)
-    return { kind: "inaccessible" };
-  if (response.status !== 200) return { kind: "unavailable" };
-  try {
-    return {
-      kind: "observed",
-      usage: parseThreadUsage(thread, await response.json()),
-    };
-  } catch {
-    return { kind: "invalid-response" };
-  }
 }
 
 /** Parse an ordered pair of canonical UTC observation timestamps. @throws On invalid bounds. */
@@ -368,9 +307,18 @@ function applyMembership(
   joins: boolean,
 ) {
   const latest = windows.at(-1);
-  if (joins && (!latest || latest.end !== null))
+  if (joins) {
+    if (latest?.end === null) return false;
+    if (latest && at < latest.end) return true;
     windows.push({ start: at, end: null });
-  if (!joins && latest?.end === null) latest.end = at;
+  } else if (latest?.end === null) {
+    if (at < latest.start) {
+      windows.pop();
+      return true;
+    }
+    latest.end = at;
+  }
+  return false;
 }
 
 function membershipIntervals(
@@ -378,17 +326,18 @@ function membershipIntervals(
   events: MembershipEvent[],
 ) {
   const intervals = new Map<string, MembershipWindow[]>();
+  const uncertain = new Set<string>();
   for (const event of events) {
     const stamp = Date.parse(event.at);
     if (!Number.isFinite(stamp)) continue;
     const at = new Date(stamp).toISOString();
     for (const { thread, joins } of membershipChanges(event, cohort)) {
       const windows = intervals.get(thread) ?? [];
-      applyMembership(windows, at, joins);
+      if (applyMembership(windows, at, joins)) uncertain.add(thread);
       if (windows.length) intervals.set(thread, windows);
     }
   }
-  return intervals;
+  return { intervals, uncertain };
 }
 
 function intersect(window: MembershipWindow, period: Bounds): Bounds[] {
@@ -471,7 +420,20 @@ function deliveryUsage(
   });
 }
 
-/** Sum covered intervals, not lifetime totals. Input rows are unique and ordered by time. */
+function observationsByThread(observations: UsageObservation[], end: string) {
+  const grouped = new Map<ThreadID, UsageObservation[]>();
+  const ordered = observations.toSorted((a, b) => a.at.localeCompare(b.at));
+  for (const row of ordered) {
+    if (row.at > end) break;
+    const rows = grouped.get(row.thread) ?? [];
+    if (rows.at(-1)?.at === row.at) continue;
+    rows.push(row);
+    grouped.set(row.thread, rows);
+  }
+  return grouped;
+}
+
+/** Sum covered intervals from events in durable order. The first observation at each instant wins. */
 export function summarizeUsage(
   state: State,
   events: MembershipEvent[],
@@ -479,15 +441,10 @@ export function summarizeUsage(
   period: ReturnType<typeof usagePeriod>,
 ) {
   const cohort = usageCohort(state);
-  const membership = membershipIntervals(cohort, events);
-  const grouped = new Map<ThreadID, UsageObservation[]>();
-  for (const row of observations) {
-    const rows = grouped.get(row.thread) ?? [];
-    rows.push(row);
-    grouped.set(row.thread, rows);
-  }
+  const { intervals, uncertain } = membershipIntervals(cohort, events);
+  const grouped = observationsByThread(observations, period.end);
   const threads = [...cohort.keys()].sort().flatMap((thread) => {
-    const windows = (membership.get(thread) ?? []).flatMap((window) =>
+    const windows = (intervals.get(thread) ?? []).flatMap((window) =>
       intersect(window, period),
     );
     return windows.length
@@ -503,7 +460,7 @@ export function summarizeUsage(
   });
   const unknownMembership = [...new Set([...cohort.keys(), ...grouped.keys()])]
     .sort()
-    .filter((thread) => !membership.has(thread));
+    .filter((thread) => uncertain.has(thread) || !intervals.has(thread));
   const covered = threads.filter((row) => row.ampUsd !== null).length;
   const complete = threads.filter((row) => row.coverage === "complete").length;
   return {

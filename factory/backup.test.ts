@@ -17,13 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backup } from "./backup";
 import registerFactory from "./plugin";
-import {
-  factoryStatus,
-  openPersistence,
-  retainUsage,
-  type State,
-} from "./persistence";
-import { parseThreadUsage } from "./usage";
+import { factoryStatus, openPersistence, type State } from "./persistence";
 
 const hash = (bytes: string | Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -299,28 +293,7 @@ process.exit(code);
     );
     storage.close();
     const usageCanary = "fixture-private-usage-canary";
-    const thread = "T-usage-fixture";
-    retainUsage(directory, {
-      thread,
-      at: "2026-10-01T00:00:00.000Z",
-      result: {
-        kind: "observed",
-        usage: parseThreadUsage(thread, {
-          threadID: thread,
-          subThreadIDs: [],
-          usage: 4,
-          orbUsage: 0,
-          toolUsage: 1,
-          estimatedProviderCostAtListPriceUSD: 0,
-          orbs: [],
-          models: [],
-          tools: [{ tool: usageCanary, calls: 1, usage: 1 }],
-        }),
-      },
-    });
-    expect(
-      (await readFile(join(directory, "usage.sqlite"))).includes(usageCanary),
-    ).toBe(true);
+    await writeFile(join(directory, "usage.sqlite"), usageCanary);
     using contaminated = new Database(join(directory, "state.sqlite"));
     contaminated.run("CREATE TABLE usage_observations (data TEXT)");
     contaminated.run("INSERT INTO usage_observations VALUES (?)", [

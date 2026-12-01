@@ -26,15 +26,57 @@ import {
   publicSummary,
   runStage,
   stages,
-  retainUsage,
   readUsageReport,
   type Run,
   type State,
 } from "./persistence";
-import { parseThreadUsage, usagePeriod } from "./usage";
+import { parseThreadUsage, usagePeriod, type UsageObservation } from "./usage";
 
 const roots: string[] = [];
 const queue = [{ id: "A", brief: "Repair value", after: [] }];
+
+test("usage membership follows durable observer transitions across a clock reversal", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "factory-usage-clock-"));
+  roots.push(directory);
+  const dates = [
+    "2026-10-01T00:00:00.000Z",
+    "2026-10-02T00:00:00.000Z",
+    "2026-10-03T00:00:00.000Z",
+  ] as const;
+  let at: string = dates[0];
+  const storage = openPersistence(directory, [], () => Date.parse(at));
+  const state: State = {
+    enabled: false,
+    runs: {},
+    foreman: {
+      notes: [],
+      handoffs: [],
+      retiredObservers: ["T-valid", "T-reversed"],
+    },
+  };
+  try {
+    storage.commit(state, "factory", "observer-registered", "T-valid");
+    at = dates[1];
+    storage.commit(state, "factory", "observer-removed", "T-valid");
+    storage.commit(state, "factory", "observer-registered", "T-reversed");
+    at = dates[0];
+    storage.commit(state, "factory", "observer-removed", "T-reversed");
+  } finally {
+    storage.close();
+  }
+  const report = readUsageReport(
+    directory,
+    usagePeriod(dates[0], dates[2]),
+    [],
+  );
+  expect(report.unknownMembership).toEqual(["T-reversed"]);
+  expect(
+    report.threads.map(({ thread, segments }) => [
+      thread,
+      segments.map(({ bounds }) => bounds),
+    ]),
+  ).toEqual([["T-valid", [{ start: dates[0], end: dates[1] }]]]);
+});
 
 test("usage reports count observed thread deltas once and keep missing coverage visible", async () => {
   const directory = await mkdtemp(join(tmpdir(), "factory-usage-"));
@@ -128,7 +170,7 @@ test("usage reports count observed thread deltas once and keep missing coverage 
     },
   });
   const workerEnd = sample("T-worker", end, 8, 2);
-  for (const row of [
+  const observations: UsageObservation[] = [
     workerEnd,
     sample(owner, previousStart, 2),
     sample(owner, previousEnd, 3),
@@ -149,20 +191,19 @@ test("usage reports count observed thread deltas once and keep missing coverage 
     sample("T-reset", end, 4),
     sample("T-unknown", start, 4, 1),
     sample("T-unknown", end, 9, 3),
-  ])
-    expect(retainUsage(directory, row)).toBe(true);
-  expect(retainUsage(directory, workerEnd)).toBe(false);
-  expect(retainUsage(directory, sample("T-worker", end, 80))).toBe(false);
-  expect(
-    retainUsage(directory, {
+    workerEnd,
+    sample("T-worker", end, 80),
+    {
       thread: "T-expired",
       at: end,
       result: { kind: "missing-or-expired" },
-    }),
-  ).toBe(true);
+    },
+  ];
 
   const before = await readFile(join(directory, "state.sqlite"));
-  const report = readUsageReport(directory, usagePeriod(start, end));
+  const read = (from: string, to: string) =>
+    readUsageReport(directory, usagePeriod(from, to), observations);
+  const report = read(start, end);
   expect(await readFile(join(directory, "state.sqlite"))).toEqual(before);
   expect(report).toMatchObject({
     coverage: "partial",
@@ -210,17 +251,15 @@ test("usage reports count observed thread deltas once and keep missing coverage 
     segments: [{ issue: "counter-decreased" }],
     ampUsd: null,
   });
-  expect(readUsageReport(directory, usagePeriod(inside, end)).ampUsd).toBe(4);
-  expect(readUsageReport(directory, usagePeriod(inside, later))).toMatchObject({
+  expect(read(inside, end).ampUsd).toBe(4);
+  expect(read(inside, later)).toMatchObject({
     ampUsd: 6,
     threads: expect.arrayContaining([
       expect.objectContaining({ thread: owner, ampUsd: null }),
       expect.objectContaining({ thread: successor, ampUsd: 2 }),
     ]),
   });
-  expect(
-    readUsageReport(directory, usagePeriod(previousStart, previousEnd)),
-  ).toMatchObject({
+  expect(read(previousStart, previousEnd)).toMatchObject({
     coverage: "complete",
     eligibleThreads: 1,
     ampUsd: 1,
@@ -237,9 +276,7 @@ test("usage reports count observed thread deltas once and keep missing coverage 
   };
   accepted.commit(state, "A", "accepted", revision);
   accepted.close();
-  expect(
-    readUsageReport(directory, usagePeriod(start, end)).acceptedDeliveries,
-  ).toEqual([
+  expect(read(start, end).acceptedDeliveries).toEqual([
     {
       ticket: "A",
       revision,
