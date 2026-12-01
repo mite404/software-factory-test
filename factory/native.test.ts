@@ -7417,7 +7417,7 @@ test("isolated verifier records an unchanged retired cleanup failure only once",
   expect(failures()).toHaveLength(1);
 });
 
-function cleanupBookkeeping() {
+function cleanupBookkeeping(handoffToExternal = true) {
   const externalPid = 4242;
   let owner: number | undefined;
   const counts = { requested: 0, closed: 0, rejectedBy: 0 };
@@ -7439,7 +7439,7 @@ function cleanupBookkeeping() {
         if (owner !== request) return;
         if (request === holdRequest) {
           await hold.promise;
-          owner = externalPid;
+          owner = handoffToExternal ? externalPid : undefined;
         } else owner = undefined;
         counts.closed++;
       },
@@ -7451,7 +7451,10 @@ function cleanupBookkeeping() {
     holdCurrent: () => {
       if (!holdRequest) holdRequest = counts.requested;
     },
-    releaseForeground: () => hold.resolve(),
+    holdAfterNextTick: () => {
+      holdRequest = counts.requested + 2;
+    },
+    release: () => hold.resolve(),
     releaseExternal: () => {
       if (owner === externalPid) owner = undefined;
     },
@@ -7494,13 +7497,8 @@ test.each(["invalid supervisor", "missing flock"] as const)(
     const gate = engine.tick("reconcile");
     try {
       const { counts, externalPid } = bookkeeping;
-      await waitForCondition(
-        () => foreground > 0 && counts.rejectedBy === foreground,
-      );
+      await waitForCondition(() => foreground > 0);
       expect(failures()).toHaveLength(0);
-      expect(
-        spawnSync("/usr/bin/flock", ["-n", retired, "/bin/true"]).status,
-      ).toBe(0);
       await waitForCondition(
         () =>
           factoryEvidence(engine.directory, "A")?.some(
@@ -7510,9 +7508,13 @@ test.each(["invalid supervisor", "missing flock"] as const)(
               item.outcome === "gate-passed",
           ) === true,
       );
-      bookkeeping.releaseForeground();
+      expect(counts.requested).toBe(foreground);
+      bookkeeping.release();
       await gate;
       await waitForCondition(() => counts.rejectedBy === externalPid);
+      expect(
+        spawnSync("/usr/bin/flock", ["-n", retired, "/bin/true"]).status,
+      ).toBe(0);
       expect(failures()).toHaveLength(0);
       const beforeWrite = counts.closed;
       bookkeeping.releaseExternal();
@@ -7531,7 +7533,7 @@ test.each(["invalid supervisor", "missing flock"] as const)(
       );
       expect(failures()).toHaveLength(1);
     } finally {
-      bookkeeping.releaseForeground();
+      bookkeeping.release();
       await gate;
       bookkeeping.releaseExternal();
       spawnSpy.mockRestore();
@@ -7539,6 +7541,42 @@ test.each(["invalid supervisor", "missing flock"] as const)(
   },
   15_000,
 );
+
+test("isolated verifier diagnostic writer releases bookkeeping before a later tick acquires it", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const bookkeeping = cleanupBookkeeping(false);
+  const { engine, session } = await isolatedGateFixture(
+    "restart cleanup",
+    bookkeeping.open,
+  );
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  await mkdir(retired);
+  await writeFile(join(retired, "supervisor"), "not a process identity");
+  const failures = () =>
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    ) ?? [];
+  bookkeeping.holdAfterNextTick();
+  let foreground: Promise<State> | undefined;
+  try {
+    await engine.tick("pause");
+    await waitForCondition(() => failures().length === 1);
+    const writer = bookkeeping.counts.requested;
+    expect(bookkeeping.counts.closed).toBe(writer - 1);
+
+    foreground = engine.tick("pause");
+    // Keep the writer acquired while the later tick would otherwise try the lock.
+    await Promise.race([foreground, Bun.sleep(750)]);
+    expect(bookkeeping.counts.requested).toBe(writer);
+    bookkeeping.release();
+    expect(await foreground).toMatchObject({ enabled: false });
+    await waitForCondition(() => bookkeeping.counts.closed >= writer + 2);
+    expect(failures()).toHaveLength(1);
+  } finally {
+    bookkeeping.release();
+    await foreground?.catch(() => {});
+  }
+});
 
 function assertIsolatedGateProof(
   directory: string,

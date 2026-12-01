@@ -3638,8 +3638,10 @@ export function createFactory(
     try {
       const failure = await recoverRetiredVerifier(retired);
       if (!failure) return;
-      // Retired ownership has been released. Retry the write, not the cleanup.
-      while (!(await tryRecordRetiredFailure(failure))) await Bun.sleep(1_000);
+      // Queue only each write attempt, after releasing retired ownership. Never
+      // put the retry delay on the foreground queue.
+      while (!(await enqueue(() => tryRecordRetiredFailure(failure))))
+        await Bun.sleep(1_000);
     } finally {
       recoveringVerifiers.delete(retired);
     }
@@ -7684,39 +7686,32 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         await configuration(root);
         return factoryStatus(directory);
       })();
-    const result = pending
-      .catch(() => {})
-      .then(async () => {
-        await assertOperational();
-        tools = currentTools(tools);
-        const initial = factoryStatus(directory);
-        assertControlCaller(initial, owner, action);
-        assertWatchdogCaller(initial, action, owner, tools);
-        if (action === "record-insight")
-          return recordInsight(selectedTicket, acceptedInsight, owner);
-        if (action === "admit") assertOwner(initial, owner);
-        if (action === "reload" || action === "admit")
-          return loadDefinition(action, owner, tools, selectedTicket);
-        const config = await effectiveConfiguration(root);
-        await requireExecution(action, owner, initial.owner);
-        if (action === "reconcile" && !creation)
-          await applyAutomationRequests(owner, tools);
-        if (!retryAdmission(initial, action, !!config.lightWorker)) {
-          if (creation)
-            throw new Error(
-              "Native creation is held; inspect current incidents",
-            );
-          return initial;
-        }
-        return reconcile(
-          action,
-          owner,
-          observe,
-          repairRequest,
-          tools,
-          creation,
-        );
-      });
+    return enqueue(async () => {
+      await assertOperational();
+      tools = currentTools(tools);
+      const initial = factoryStatus(directory);
+      assertControlCaller(initial, owner, action);
+      assertWatchdogCaller(initial, action, owner, tools);
+      if (action === "record-insight")
+        return recordInsight(selectedTicket, acceptedInsight, owner);
+      if (action === "admit") assertOwner(initial, owner);
+      if (action === "reload" || action === "admit")
+        return loadDefinition(action, owner, tools, selectedTicket);
+      const config = await effectiveConfiguration(root);
+      await requireExecution(action, owner, initial.owner);
+      if (action === "reconcile" && !creation)
+        await applyAutomationRequests(owner, tools);
+      if (!retryAdmission(initial, action, !!config.lightWorker)) {
+        if (creation)
+          throw new Error("Native creation is held; inspect current incidents");
+        return initial;
+      }
+      return reconcile(action, owner, observe, repairRequest, tools, creation);
+    });
+  }
+
+  function enqueue<T>(run: () => Promise<T>) {
+    const result = pending.catch(() => {}).then(run);
     pending = result;
     return result;
   }
