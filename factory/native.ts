@@ -1758,27 +1758,18 @@ async function retireVerifier(directory: string) {
 
 type ReportVerifierCleanup = (detail: string, subjectPrefix?: string) => void;
 
-function retiredVerifierFailure(
-  retired: string,
-  error: unknown,
-  report: ReportVerifierCleanup,
-) {
+function retiredVerifierFailure(retired: string, error: unknown) {
   const prefix = `Isolated verifier cleanup failed at ${retired}: `;
-  const detail = prefix + String(error);
-  report(detail, prefix);
-  return detail;
+  return { detail: prefix + String(error), prefix };
 }
 
-async function cleanRetiredVerifier(
-  retired: string,
-  report: ReportVerifierCleanup,
-) {
+async function cleanRetiredVerifier(retired: string) {
   try {
     if (!(await stopVerifier(retired))) return;
     await verifierPhase(retired, "cleanup", ["session"]);
     rmdirSync(retired);
   } catch (error) {
-    return retiredVerifierFailure(retired, error, report);
+    return retiredVerifierFailure(retired, error);
   }
 }
 
@@ -1795,25 +1786,25 @@ function lockRetiredVerifier(fd: number) {
   });
 }
 
-async function recoverRetiredVerifier(
-  retired: string,
-  report: ReportVerifierCleanup,
-) {
+async function recoverRetiredVerifier(retired: string) {
   try {
     // Lock the retired directory inode, not a file that cleanup could unlink mid-run.
     // flock shares this open description; coordinator exit releases it, not the child marker.
     await using owner = await open(
       retired,
       constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    );
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!owner) return;
     const status = await lockRetiredVerifier(owner.fd);
     if (status === 75) return;
     if (status !== 0)
       throw new Error(`flock exited ${status ?? "without status"}`);
-    if (existsSync(retired)) await cleanRetiredVerifier(retired, report);
+    if (existsSync(retired)) return await cleanRetiredVerifier(retired);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-      retiredVerifierFailure(retired, error, report);
+    return retiredVerifierFailure(retired, error);
   }
 }
 
@@ -1829,7 +1820,11 @@ async function finishVerifier(
     report(detail);
     return detail;
   }
-  if (retired) return cleanRetiredVerifier(retired, report);
+  if (retired) {
+    const failure = await cleanRetiredVerifier(retired);
+    if (failure) report(failure.detail, failure.prefix);
+    return failure?.detail;
+  }
   if (!existsSync(verifierDirectory(directory))) return;
   const detail = "Isolated verifier supervisor still live";
   report(detail);
@@ -3636,6 +3631,20 @@ export function createFactory(
       event(ticket, "verifier-cleanup-failed", detail, prefix);
   }
 
+  async function recoverAndReportRetiredVerifier(retired: string) {
+    const failure = await recoverRetiredVerifier(retired);
+    if (!failure) return;
+    // Do not hold either lock during the other operation. Only the diagnostic write
+    // joins the foreground's bookkeeping lock, after releasing retired ownership.
+    const store = openStore(join(directory, "bookkeeping"));
+    try {
+      await store.init();
+      verifierCleanupFailed("factory")(failure.detail, failure.prefix);
+    } finally {
+      await store.close();
+    }
+  }
+
   async function prompt(
     task: Task,
     run: Extract<Run, { kind: "running" }>,
@@ -4310,9 +4319,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             item.isDirectory() &&
             /^isolated-verifier-retired-[\da-f-]{36}$/.test(item.name),
         )) {
-          void recoverRetiredVerifier(
+          void recoverAndReportRetiredVerifier(
             join(directory, entry.name),
-            verifierCleanupFailed("factory"),
           ).catch((error: unknown) => {
             process.stderr.write(
               `Cannot record retired verifier cleanup: ${String(error)}\n`,

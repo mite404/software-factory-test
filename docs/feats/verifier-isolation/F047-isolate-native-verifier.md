@@ -63,7 +63,8 @@ Recovery of older retired sessions does not wait before dispatching a due gate. 
 restart, the lock is released but the saved cleanup supervisor remains; recovery checks its
 liveness before starting another cleanup. Failed removal makes the affected gate unavailable.
 The coordinator records `verifier-cleanup-failed` once for each unchanged failure on a retired
-session. Usage remains disabled.
+session, including a missing `flock` executable. Only the diagnostic write takes the bookkeeping
+lock after recovery releases the retired directory lock. Usage remains disabled.
 
 ### Prototype evidence (2026-12-01)
 

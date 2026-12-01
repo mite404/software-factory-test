@@ -7077,8 +7077,11 @@ const isolatedGateModes = [
 ] as const;
 type IsolatedGateMode = (typeof isolatedGateModes)[number];
 
-async function isolatedGateFixture(mode: IsolatedGateMode) {
-  const f = await preparationFixture(() => "");
+async function isolatedGateFixture(
+  mode: IsolatedGateMode,
+  bookkeeping = openStore,
+) {
+  const f = await preparationFixture(() => "", undefined, bookkeeping);
   f.host.create = async () => "T-worker";
   f.host.send = async () => {};
   const path = join(f.root, ".factory.json");
@@ -7413,6 +7416,113 @@ test("isolated verifier records an unchanged retired cleanup failure only once",
   });
   expect(failures()).toHaveLength(1);
 });
+
+function cleanupBookkeeping() {
+  let tail = Promise.resolve();
+  const counts = { requested: 0, closed: 0 };
+  const hold = Promise.withResolvers<void>();
+  let holdRequest = 0;
+  const open = (): Bookkeeping => {
+    const released = Promise.withResolvers<void>();
+    let request = 0;
+    return {
+      ...openStore(),
+      async init() {
+        request = ++counts.requested;
+        const before = tail;
+        tail = released.promise;
+        await before;
+      },
+      async close() {
+        if (request === holdRequest && request !== 0) await hold.promise;
+        counts.closed++;
+        released.resolve();
+      },
+    };
+  };
+  return {
+    open,
+    counts,
+    holdCurrent: () => {
+      if (!holdRequest) holdRequest = counts.requested;
+    },
+    release: () => hold.resolve(),
+  };
+}
+
+test.each(["invalid supervisor", "missing flock"] as const)(
+  "isolated verifier writes %s diagnostics under the bookkeeping lock",
+  async (failure) => {
+    if (process.platform !== "linux" || process.getuid?.() === 0) return;
+    const bookkeeping = cleanupBookkeeping();
+    const { engine, session, due, revision } = await isolatedGateFixture(
+      "restart cleanup",
+      bookkeeping.open,
+    );
+    const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+    await mkdir(retired);
+    await writeFile(join(retired, "supervisor"), "not a process identity");
+    let foreground = 0;
+    const realSpawn = childProcess.spawn;
+    const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(
+      new Proxy(realSpawn, {
+        apply(target, receiver, args) {
+          if (args[0] === "/usr/bin/flock") {
+            foreground ||= bookkeeping.counts.requested;
+            bookkeeping.holdCurrent();
+            if (failure === "missing flock")
+              args[0] = join(retired, "missing-flock");
+          }
+          return Reflect.apply(target, receiver, args);
+        },
+      }),
+    );
+    const failures = () =>
+      factoryEvents(engine.directory)?.filter(
+        ({ action }) => action === "verifier-cleanup-failed",
+      ) ?? [];
+    due();
+    const gate = engine.tick("reconcile");
+    try {
+      await waitForCondition(
+        () =>
+          (foreground > 0 && bookkeeping.counts.requested > foreground) ||
+          failures().length > 0,
+      );
+      expect(failures()).toHaveLength(0);
+      await waitForCondition(
+        () =>
+          factoryEvidence(engine.directory, "A")?.some(
+            (item) =>
+              item.kind === "gate" &&
+              item.revision === revision &&
+              item.outcome === "gate-passed",
+          ) === true,
+      );
+      bookkeeping.release();
+      await gate;
+      await waitForCondition(() => bookkeeping.counts.closed > foreground);
+      expect(failures()).toHaveLength(1);
+      expect(failures()[0]?.detail).toContain(
+        failure === "missing flock"
+          ? "ENOENT"
+          : "Invalid isolated verifier process identity",
+      );
+
+      const beforeRetry = bookkeeping.counts.closed;
+      await engine.tick("pause");
+      await waitForCondition(
+        () => bookkeeping.counts.closed >= beforeRetry + 2,
+      );
+      expect(failures()).toHaveLength(1);
+    } finally {
+      bookkeeping.release();
+      await gate;
+      spawnSpy.mockRestore();
+    }
+  },
+  15_000,
+);
 
 function assertIsolatedGateProof(
   directory: string,
