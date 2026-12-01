@@ -35,31 +35,25 @@ import { parseThreadUsage, usagePeriod, type UsageObservation } from "./usage";
 const roots: string[] = [];
 const queue = [{ id: "A", brief: "Repair value", after: [] }];
 
-test("usage membership excludes reversed observer and handoff windows", async () => {
+test("usage membership carries the clock floor through chained handoffs", async () => {
   const directory = await mkdtemp(join(tmpdir(), "factory-usage-clock-"));
   roots.push(directory);
   const dates = [
     "2026-10-01T00:00:00.000Z",
     "2026-10-02T00:00:00.000Z",
     "2026-10-03T00:00:00.000Z",
+    "2026-10-04T00:00:00.000Z",
+    "2026-10-05T00:00:00.000Z",
   ] as const;
   let at: string = dates[0];
   const storage = openPersistence(directory, [], () => Date.parse(at));
   const state: State = {
     enabled: false,
-    owner: "T-incoming",
+    owner: "T-recovered",
     runs: {},
     foreman: {
       notes: [],
-      handoffs: [
-        {
-          from: "T-outgoing",
-          to: "T-incoming",
-          at: Date.parse(dates[0]),
-          decision: "fixture",
-          clear: "cleared",
-        },
-      ],
+      handoffs: [],
       retiredObservers: ["T-valid", "T-reversed"],
     },
   };
@@ -68,24 +62,40 @@ test("usage membership excludes reversed observer and handoff windows", async ()
     at = dates[1];
     storage.commit(state, "factory", "observer-removed", "T-valid");
     storage.commit(state, "factory", "observer-registered", "T-reversed");
-    storage.commit(state, "factory", "started", "T-outgoing");
     at = dates[0];
     storage.commit(state, "factory", "observer-removed", "T-reversed");
-    storage.commit(
-      state,
-      "factory",
-      "foreman-handoff",
-      JSON.stringify({ from: "T-outgoing", to: "T-incoming" }),
-    );
+    at = dates[3];
+    storage.commit(state, "factory", "started", "T-outgoing");
+    for (const [from, to, time] of [
+      ["T-outgoing", "T-incoming", dates[1]],
+      ["T-incoming", "T-chained", dates[2]],
+      ["T-chained", "T-recovered", dates[3]],
+    ] as const) {
+      at = time;
+      state.foreman!.handoffs.push({
+        from,
+        to,
+        at: Date.parse(at),
+        decision: "fixture",
+        clear: "cleared",
+      });
+      storage.commit(
+        state,
+        "factory",
+        "foreman-handoff",
+        JSON.stringify({ from, to }),
+      );
+    }
   } finally {
     storage.close();
   }
   const report = readUsageReport(
     directory,
-    usagePeriod(dates[0], dates[2]),
+    usagePeriod(dates[0], dates[4]),
     [],
   );
   expect(report.unknownMembership).toEqual([
+    "T-chained",
     "T-incoming",
     "T-outgoing",
     "T-reversed",
@@ -95,7 +105,10 @@ test("usage membership excludes reversed observer and handoff windows", async ()
       thread,
       segments.map(({ bounds }) => bounds),
     ]),
-  ).toEqual([["T-valid", [{ start: dates[0], end: dates[1] }]]]);
+  ).toEqual([
+    ["T-recovered", [{ start: dates[3], end: dates[4] }]],
+    ["T-valid", [{ start: dates[0], end: dates[1] }]],
+  ]);
 });
 
 test("usage reports count observed thread deltas once and keep missing coverage visible", async () => {
@@ -222,7 +235,8 @@ test("usage reports count observed thread deltas once and keep missing coverage 
 
   const before = await readFile(join(directory, "state.sqlite"));
   const offsetReport = readUsageReport(directory, usagePeriod(start, end), [
-    sample("T-worker", "2026-10-03T02:00:00.000+02:00", 8),
+    sample("T-worker", "2026-10-03T02:00:00.0001+02:00", 70),
+    sample("T-worker", "2026-10-03T02:00:00.0000+02:00", 8),
     sample("T-worker", "2026-09-30T19:00:00.000-05:00", 5),
     sample("T-worker", end, 90),
     sample("T-worker", "2026-10-02T23:00:00.000-02:00", 99),

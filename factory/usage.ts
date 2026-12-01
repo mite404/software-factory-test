@@ -308,43 +308,55 @@ function applyMembership(
 ) {
   const latest = windows.at(-1);
   if (joins) {
-    if (latest?.end === null) return false;
-    if (latest && at < latest.end) return true;
+    if (latest?.end === null) return;
+    if (latest && at < latest.end) return latest.end;
     windows.push({ start: at, end: null });
   } else if (latest?.end === null) {
     if (at < latest.start) {
       windows.pop();
-      return true;
+      return latest.start;
     }
     latest.end = at;
   }
-  return false;
+}
+
+function membershipReplay() {
+  const intervals = new Map<string, MembershipWindow[]>();
+  const uncertain = new Set<string>();
+  const pendingFloors = new Map<string, string>();
+  function transition(
+    at: string,
+    { thread, joins }: MembershipChange,
+    inherited: string,
+  ) {
+    const windows = intervals.get(thread) ?? [];
+    const pending = pendingFloors.get(thread) ?? "";
+    const floor = pending > inherited ? pending : inherited;
+    pendingFloors.delete(thread);
+    const reversed = at < floor ? floor : applyMembership(windows, at, joins);
+    if (reversed) uncertain.add(thread);
+    if (joins && reversed) pendingFloors.set(thread, reversed);
+    intervals.set(thread, windows);
+    return reversed ?? "";
+  }
+  function apply(at: string, changes: MembershipChange[]) {
+    // A handoff replays its leave first, then passes any clock floor to its join.
+    let floor = "";
+    for (const change of changes) floor = transition(at, change, floor);
+  }
+  return { intervals, uncertain, apply };
 }
 
 function membershipIntervals(
   cohort: ReadonlyMap<string, Attribution>,
   events: MembershipEvent[],
 ) {
-  const intervals = new Map<string, MembershipWindow[]>();
-  const uncertain = new Set<string>();
+  const { apply, intervals, uncertain } = membershipReplay();
   for (const event of events) {
     const stamp = Date.parse(event.at);
     if (!Number.isFinite(stamp)) continue;
     const at = new Date(stamp).toISOString();
-    let reversedLeave = false;
-    for (const { thread, joins } of membershipChanges(event, cohort)) {
-      // A handoff replays its leave before its join. A reversed leave cannot date either side.
-      if (reversedLeave) {
-        uncertain.add(thread);
-        continue;
-      }
-      const windows = intervals.get(thread) ?? [];
-      if (applyMembership(windows, at, joins)) {
-        uncertain.add(thread);
-        reversedLeave = !joins;
-      }
-      if (windows.length) intervals.set(thread, windows);
-    }
+    apply(at, membershipChanges(event, cohort));
   }
   return { intervals, uncertain };
 }
@@ -431,14 +443,15 @@ function deliveryUsage(
 
 function observationInstant(value: string) {
   const match =
-    /^(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,3}))?(Z|[+-]\d\d:\d\d)$/.exec(
+    /^(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,3})0*)?(Z|[+-]\d\d:\d\d)$/.exec(
       value,
     );
   if (!match) return null;
-  const stamp = Date.parse(value);
-  if (!Number.isFinite(stamp)) return null;
-  const utc = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}Z`;
+  const wall = `${match[1]}.${(match[2] ?? "").padEnd(3, "0")}`;
+  const utc = `${wall}Z`;
   if (new Date(utc).toJSON() !== utc) return null;
+  const stamp = Date.parse(`${wall}${match[3]}`);
+  if (!Number.isFinite(stamp)) return null;
   const instant = new Date(stamp).toISOString();
   return instant.length === utc.length ? instant : null;
 }
@@ -488,7 +501,9 @@ export function summarizeUsage(
   });
   const unknownMembership = [...new Set([...cohort.keys(), ...grouped.keys()])]
     .sort()
-    .filter((thread) => uncertain.has(thread) || !intervals.has(thread));
+    .filter(
+      (thread) => uncertain.has(thread) || !intervals.get(thread)?.length,
+    );
   const covered = threads.filter((row) => row.ampUsd !== null).length;
   const complete = threads.filter((row) => row.coverage === "complete").length;
   return {

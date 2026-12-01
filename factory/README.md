@@ -2191,8 +2191,9 @@ Each thread's reporting window intersects the requested period with its recorded
 Native creation, Foreman start or handoff, and observer registration or removal establish
 membership boundaries. Transitions replay in durable event order; a clock reversal invalidates
 the affected membership window rather than leaving it open. A reversed handoff cannot date
-either side of the transfer. Worker and reviewer association
-persists after completion. A thread that joined later cannot lower historical coverage.
+either side of the transfer. Subsequent handoffs inherit that timestamp's lower bound until
+the clock catches up. Worker and reviewer association persists after completion. A thread that
+joined later cannot lower historical coverage.
 Undated, unrecognized, or reversed windows are reported as unknown and excluded from totals and
 the coverage denominator. The report counts each thread once and sums deltas only within its
 individual membership windows. Exact observations at both
@@ -2202,8 +2203,9 @@ collect usage or change storage.
 
 The calculation includes blocked work and known retry threads even without a delivery. Ticket
 state is the state at report time. Lifetime usage cannot split same-thread work among attempts.
-Observation timestamps are normalized to UTC before sorting and deduplication. Invalid timestamps
-are ignored. Deltas may use both period endpoints, but delivery selection excludes the start and
+Observation timestamps are normalized to UTC before sorting and deduplication. Extra fractional
+trailing zeros are accepted, but invalid and sub-millisecond instants are ignored. Deltas may
+use both period endpoints, but delivery selection excludes the start and
 includes the end so adjacent periods cannot count the same acceptance twice.
 For deliveries selected in the requested period, it also shows each ticket's
 attributable period spending, including retries, with coverage. It is not lifetime delivery cost.
