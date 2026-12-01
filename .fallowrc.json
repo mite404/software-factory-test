@@ -4,6 +4,7 @@
     "factory/plugin.ts",
     "factory/dashboard.ts",
     "factory/setup-factory.ts",
+    "factory/usage-report.ts",
     "web/index.html",
     "web/replay.ts"
   ],

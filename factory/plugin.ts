@@ -33,7 +33,6 @@ import {
   hasRestoreHold,
   lifecycleStatus,
   repairAttemptCap,
-  readUsageReport,
   retainUsage,
   runStage,
   runCheckpoint,
@@ -55,7 +54,7 @@ import {
   type NativeHost,
 } from "./native";
 import { observerInstructions } from "./watchdog";
-import { fetchThreadUsage, usageCohort, usagePeriod } from "./usage";
+import { fetchThreadUsage } from "./usage";
 
 const controlActions = [
   "status",
@@ -139,6 +138,11 @@ function controlReply(state: State, caller: string) {
   );
 }
 
+// Live `amp plugins show-docs` contract; the pinned declarations predate attribution.
+type AttributedConfirmation = PluginConfirmOptions & {
+  onAnswered(answer: { responder: { userID: string } | undefined }): void;
+};
+
 async function confirmRepair(
   root: string,
   incident: StopIncident,
@@ -156,10 +160,7 @@ async function confirmRepair(
   };
   ctx.signal?.throwIfAborted();
   let userID: string | undefined;
-  // Live `amp plugins show-docs` contract; the pinned declarations predate attribution.
-  const options: PluginConfirmOptions & {
-    onAnswered(answer: { responder: { userID: string } | undefined }): void;
-  } = {
+  const options: AttributedConfirmation = {
     title: `Resume capped factory ticket ${binding.ticket}?`,
     message: `Owner: ${binding.owner}\nTicket: ${binding.ticket}\nRejected attempt: ${binding.attempt}\nIncident: ${binding.incident}\nCandidate base: ${binding.base}\nIntegration base: ${binding.integrationBase}\nThis queues one more attempt in the original worker. It does not accept code or start a paused factory.`,
     requireHuman: true,
@@ -233,25 +234,41 @@ function threadTarget(
   return input.thread as PluginToolContext["thread"]["id"];
 }
 
-function usageOwner(directory: string, ctx: PluginToolContext) {
+function requireUsageTarget(
+  directory: string,
+  ctx: PluginToolContext,
+  thread: PluginToolContext["thread"]["id"],
+) {
   const state = factoryStatus(directory);
   assertControlCaller(state, ctx.thread.id, "usage");
   if (state.owner !== ctx.thread.id)
     throw new Error("Usage requires the owning Foreman");
-  return state;
+  if (hasRestoreHold(directory) || !threadRole(state, thread))
+    throw new Error("Usage requires a verified native factory thread");
 }
 
-function usageTarget(state: State, input: Record<string, unknown>) {
-  inputKeys(input, ["action", "thread", "usageParent"]);
-  const thread = threadTarget({ thread: input.thread });
-  if (input.usageParent === undefined) return { thread, parent: null };
-  const parent = threadTarget({ thread: input.usageParent });
-  const cohort = usageCohort(state);
-  if (parent === thread || cohort.has(thread) || !cohort.has(parent))
-    throw new Error(
-      "Usage parent must be a known native parent of a separate, unregistered child",
-    );
-  return { thread, parent };
+async function confirmUsage(
+  ctx: PluginToolContext,
+  thread: string,
+  root: string,
+  operator: string,
+) {
+  let responderID: string | undefined;
+  const confirmation: AttributedConfirmation = {
+    title: "Collect Amp thread usage?",
+    message: `Read and retain lifetime usage locally for ${thread} in ${root}. This makes one request to the Amp External API.`,
+    requireHuman: true,
+    onAnswered: ({ responder }) => {
+      responderID = responder?.userID;
+    },
+  };
+  ctx.signal?.throwIfAborted();
+  const approved = await ctx.ui.confirm(confirmation);
+  ctx.signal?.throwIfAborted();
+  if (approved !== true)
+    throw new Error("Usage collection requires human confirmation");
+  if (responderID !== operator)
+    throw new Error("Usage collection requires the authorized operator");
 }
 
 function pageInteger(value: unknown, minimum: number, maximum: number) {
@@ -525,6 +542,8 @@ export default function registerFactory(
     };
     /** Trusted credential seam; production defaults to an explicitly provisioned M2M access token. */
     usageToken?: () => string | undefined;
+    /** Operator Amp user ID from trusted installation settings, never control input. */
+    usageOperator?: string;
     /** Substitute only the External API transport in fixture tests. */
     usageFetch?: Parameters<typeof fetchThreadUsage>[2];
   } = {},
@@ -980,23 +999,19 @@ export default function registerFactory(
       "collect-usage",
       async (input, ctx) => {
         const { directory } = factory;
-        const state = usageOwner(directory, ctx);
-        const { thread, parent } = usageTarget(state, input);
+        const thread = threadTarget(input);
+        requireUsageTarget(directory, ctx, thread);
         const token = (
           options.usageToken ??
           (() => process.env.FACTORY_AMP_USAGE_ACCESS_TOKEN)
         )()?.trim();
-        if (!token) throw new Error("Amp usage collection is not configured");
-        ctx.signal?.throwIfAborted();
-        const approved = await ctx.ui.confirm({
-          title: "Collect Amp thread usage?",
-          message: `Read and retain lifetime usage for ${thread} in ${root}${parent ? `, attributed as a child of ${parent}` : ""}. This makes one request to the Amp External API.`,
-          requireHuman: true,
-        });
-        ctx.signal?.throwIfAborted();
-        if (approved !== true)
-          throw new Error("Usage collection requires human confirmation");
-        usageOwner(directory, ctx);
+        const operator = (
+          options.usageOperator ?? process.env.FACTORY_AMP_USAGE_OPERATOR_ID
+        )?.trim();
+        if (!token || !operator)
+          throw new Error("Amp usage collection is not configured");
+        await confirmUsage(ctx, thread, root, operator);
+        requireUsageTarget(directory, ctx, thread);
         const result = await fetchThreadUsage(
           thread,
           token,
@@ -1005,25 +1020,8 @@ export default function registerFactory(
         );
         ctx.signal?.throwIfAborted();
         const at = new Date().toISOString();
-        const retained = retainUsage(directory, ctx.thread.id, {
-          thread,
-          at,
-          parent,
-          result,
-        });
-        return { thread, at, kind: result.kind, retained };
-      },
-    ],
-    [
-      "usage-report",
-      async (input, ctx) => {
-        inputKeys(input, ["action", "usageStart", "usageEnd"]);
-        usageOwner(factory.directory, ctx);
-        return readUsageReport(
-          factory.directory,
-          ctx.thread.id,
-          usagePeriod(input.usageStart, input.usageEnd),
-        );
+        requireUsageTarget(directory, ctx, thread);
+        return { retained: retainUsage(directory, { thread, at, result }) };
       },
     ],
     [
@@ -1193,22 +1191,6 @@ export default function registerFactory(
         },
         incident: { type: "string", minLength: 1 },
         thread: { type: "string", pattern: "^T-[a-zA-Z0-9_-]+$" },
-        usageParent: {
-          type: "string",
-          pattern: "^T-[a-zA-Z0-9_-]+$",
-          description:
-            "For owner-only collect-usage: optional known native parent of the explicit child thread. Requires human confirmation for the exact target and attribution.",
-        },
-        usageStart: {
-          type: "string",
-          description:
-            "For owner-only usage-report: inclusive starting observation boundary (UTC ISO timestamp with milliseconds). Reads local storage only.",
-        },
-        usageEnd: {
-          type: "string",
-          description:
-            "For usage-report: ending observation boundary (UTC ISO timestamp with milliseconds).",
-        },
         role: { type: "string", enum: ["worker", "reviewer"] },
         full: { type: "boolean" },
         from: { type: "string", enum: ["start", "end"] },

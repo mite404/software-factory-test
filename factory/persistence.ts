@@ -2,9 +2,13 @@ import { Database } from "bun:sqlite";
 import type { AgentReasoningEffort } from "@ampcode/plugin";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   writeFileSync,
@@ -41,6 +45,7 @@ import type { Check } from "./config";
 import {
   parseUsageResult,
   summarizeUsage,
+  usageMembershipActions,
   usageSource,
   type UsageObservation,
   type usagePeriod,
@@ -1710,10 +1715,7 @@ function validEvidence(item: Omit<Evidence, "content">) {
   );
 }
 
-function hasTable(
-  db: Database,
-  name: "evidence" | "lessons" | "usage_observations",
-) {
+function hasTable(db: Database, name: "evidence" | "lessons") {
   return !!db
     .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
     .get(name);
@@ -3251,34 +3253,50 @@ export function factoryRecords(directory: string) {
   }
 }
 
-/** Retain the first observation for this source, thread and instant. @throws On lost ownership or failed I/O. */
-export function retainUsage(
-  directory: string,
-  owner: ThreadID,
-  row: UsageObservation,
-) {
-  const db = database(directory, false);
+function privateUsageDatabase(directory: string, readonly: boolean) {
+  const path = join(directory, "usage.sqlite");
+  const flags = readonly
+    ? constants.O_RDONLY
+    : constants.O_RDWR | constants.O_CREAT;
+  const descriptor = openSync(
+    path,
+    flags | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    0o600,
+  );
   try {
+    const stat = fstatSync(descriptor);
+    if (
+      !stat.isFile() ||
+      (stat.mode & 0o077) !== 0 ||
+      stat.uid !== process.getuid?.()
+    )
+      throw new Error(
+        "Usage database must be a private regular file owned by the local user",
+      );
+    return new Database(path, { readonly, create: false, strict: true });
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/** Retain the first observation outside the backed-up coordinator database. @throws On failed local I/O. */
+export function retainUsage(directory: string, row: UsageObservation) {
+  const db = privateUsageDatabase(directory, false);
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
     return db
       .transaction(() => {
-        if (readState(db).owner !== owner)
-          throw new Error("Usage requires the owning Foreman");
         db.run(`CREATE TABLE IF NOT EXISTS usage_observations (
-        source TEXT NOT NULL, thread TEXT NOT NULL, at TEXT NOT NULL, parent TEXT, result TEXT NOT NULL,
+        source TEXT NOT NULL, thread TEXT NOT NULL, at TEXT NOT NULL, result TEXT NOT NULL,
         PRIMARY KEY (source, thread, at))`);
         return (
           db
             .query(
-              `INSERT INTO usage_observations (source, thread, at, parent, result)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT(source, thread, at) DO NOTHING`,
+              `INSERT INTO usage_observations (source, thread, at, result)
+        VALUES (?, ?, ?, ?) ON CONFLICT(source, thread, at) DO NOTHING`,
             )
-            .run(
-              usageSource,
-              row.thread,
-              row.at,
-              row.parent,
-              JSON.stringify(row.result),
-            ).changes === 1
+            .run(usageSource, row.thread, row.at, JSON.stringify(row.result))
+            .changes === 1
         );
       })
       .immediate();
@@ -3287,41 +3305,58 @@ export function retainUsage(
   }
 }
 
-/** Read only retained usage and native attribution from one snapshot. @throws On lost ownership or invalid storage. */
-export function readUsageReport(
-  directory: string,
-  owner: ThreadID,
-  period: ReturnType<typeof usagePeriod>,
-) {
+function usageProject(directory: string) {
   const db = database(directory, true);
   try {
-    return db.transaction(() => {
-      const state = readState(db);
-      if (state.owner !== owner)
-        throw new Error("Usage requires the owning Foreman");
-      const rows = hasTable(db, "usage_observations")
-        ? db
-            .query<
-              Omit<UsageObservation, "result"> & { result: string },
-              [string, string]
-            >(
-              `SELECT thread, at, parent, result FROM usage_observations
-             WHERE source = ? AND at <= ? ORDER BY thread, at`,
-            )
-            .all(usageSource, period.end)
-        : [];
-      return summarizeUsage(
-        state,
-        rows.map((row) => ({
-          ...row,
-          result: parseUsageResult(row.thread, JSON.parse(row.result)),
-        })),
-        period,
-      );
-    })();
+    return db.transaction(() => ({
+      state: readState(db),
+      events: db
+        .query<Event, string[]>(
+          `SELECT at, ticket, action, detail FROM events
+        WHERE action IN (${usageMembershipActions.map(() => "?").join(",")}) ORDER BY at, id`,
+        )
+        .all(...usageMembershipActions),
+    }))();
   } finally {
     db.close();
   }
+}
+
+function localUsageRows(directory: string, end: string) {
+  if (!lstatSync(join(directory, "usage.sqlite"), { throwIfNoEntry: false }))
+    return [];
+  const db = privateUsageDatabase(directory, true);
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    return db
+      .query<
+        Omit<UsageObservation, "result"> & { result: string },
+        [string, string]
+      >(
+        `SELECT thread, at, result FROM usage_observations WHERE source = ? AND at <= ? ORDER BY thread, at`,
+      )
+      .all(usageSource, end)
+      .map((row) => ({
+        ...row,
+        result: parseUsageResult(row.thread, JSON.parse(row.result)),
+      }));
+  } finally {
+    db.close();
+  }
+}
+
+/** Read local-only usage and a coordinator membership snapshot without writes. @throws On invalid storage. */
+export function readUsageReport(
+  directory: string,
+  period: ReturnType<typeof usagePeriod>,
+) {
+  const { state, events } = usageProject(directory);
+  return summarizeUsage(
+    state,
+    events,
+    localUsageRows(directory, period.end),
+    period,
+  );
 }
 
 function ticketEvidence(db: Database, directory: string, ticket: string) {

@@ -1,6 +1,14 @@
 import type { Run, State, ThreadID } from "./persistence";
 
 export const usageSource = "amp-external-v2-thread-lifetime";
+export const usageMembershipActions = [
+  "started",
+  "created",
+  "review-created",
+  "foreman-handoff",
+  "observer-registered",
+  "observer-removed",
+];
 
 type UsageResult =
   | { kind: "observed"; usage: ReturnType<typeof parseThreadUsage> }
@@ -15,7 +23,6 @@ type UsageResult =
 export type UsageObservation = {
   thread: ThreadID;
   at: string;
-  parent: ThreadID | null;
   result: UsageResult;
 };
 
@@ -28,6 +35,16 @@ type Attribution =
       role: "worker" | "reviewer";
       ticketState: Run["kind"] | null;
     };
+
+type MembershipEvent = {
+  at: string;
+  ticket: string;
+  action: string;
+  detail: string;
+};
+type MembershipChange = { thread: string; joins: boolean };
+type Bounds = ReturnType<typeof usagePeriod>;
+type MembershipWindow = { start: string; end: string | null };
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -220,8 +237,7 @@ function ticketUsageThreads(state: State) {
   return cohort;
 }
 
-/** The locally known native cohort, including retained workers, reviewers, and coordinators. */
-export function usageCohort(state: State) {
+function usageCohort(state: State) {
   const cohort = ticketUsageThreads(state);
   for (const thread of [
     state.owner,
@@ -298,44 +314,202 @@ function sumObserved(values: (number | null)[]) {
     : null;
 }
 
+function sharedMembership(event: MembershipEvent): MembershipChange[] {
+  if (event.action !== "foreman-handoff")
+    return [
+      { thread: event.detail, joins: event.action !== "observer-removed" },
+    ];
+  const detail = object(JSON.parse(event.detail));
+  if (typeof detail.from !== "string" || typeof detail.to !== "string")
+    return [];
+  return [
+    { thread: detail.from, joins: false },
+    { thread: detail.to, joins: true },
+  ];
+}
+
+function ticketMembership(
+  event: MembershipEvent,
+  cohort: ReadonlyMap<string, Attribution>,
+  review: boolean,
+): MembershipChange[] {
+  const thread = review
+    ? object(JSON.parse(event.detail)).thread
+    : event.detail;
+  if (typeof thread !== "string") return [];
+  const attribution = cohort.get(thread);
+  return attribution?.kind === "ticket" &&
+    attribution.ticket === event.ticket &&
+    attribution.role === (review ? "reviewer" : "worker")
+    ? [{ thread, joins: true }]
+    : [];
+}
+
+function membershipChanges(
+  event: MembershipEvent,
+  cohort: ReadonlyMap<string, Attribution>,
+) {
+  switch (event.action) {
+    case "created":
+    case "review-created":
+      return ticketMembership(event, cohort, event.action === "review-created");
+    default:
+      return event.ticket === "factory"
+        ? sharedMembership(event).filter(
+            ({ thread }) => cohort.get(thread)?.kind === "shared",
+          )
+        : [];
+  }
+}
+
+function applyMembership(
+  windows: MembershipWindow[],
+  at: string,
+  joins: boolean,
+) {
+  const latest = windows.at(-1);
+  if (joins && (!latest || latest.end !== null))
+    windows.push({ start: at, end: null });
+  if (!joins && latest?.end === null) latest.end = at;
+}
+
+function membershipIntervals(
+  cohort: ReadonlyMap<string, Attribution>,
+  events: MembershipEvent[],
+) {
+  const intervals = new Map<string, MembershipWindow[]>();
+  for (const event of events) {
+    const stamp = Date.parse(event.at);
+    if (!Number.isFinite(stamp)) continue;
+    const at = new Date(stamp).toISOString();
+    for (const { thread, joins } of membershipChanges(event, cohort)) {
+      const windows = intervals.get(thread) ?? [];
+      applyMembership(windows, at, joins);
+      if (windows.length) intervals.set(thread, windows);
+    }
+  }
+  return intervals;
+}
+
+function intersect(window: MembershipWindow, period: Bounds): Bounds[] {
+  const start = window.start > period.start ? window.start : period.start;
+  const end = window.end && window.end < period.end ? window.end : period.end;
+  return start < end ? [{ start, end }] : [];
+}
+
+function usageCoverage(covered: number, complete: number, eligible: number) {
+  return !covered ? "missing" : complete === eligible ? "complete" : "partial";
+}
+
+function projectThread(
+  thread: ThreadID,
+  attribution: Attribution,
+  rows: UsageObservation[],
+  windows: Bounds[],
+) {
+  const segments = windows.map((bounds) => ({
+    bounds,
+    ...threadPeriod(
+      rows.filter(({ at }) => at >= bounds.start && at <= bounds.end),
+      bounds,
+    ),
+  }));
+  const ampUsd = sumObserved(segments.map((row) => row.ampUsd));
+  const complete = segments.filter((row) => row.coverage === "complete").length;
+  return {
+    thread,
+    attribution,
+    segments,
+    ampUsd,
+    byokEstimatedUsd: sumObserved(segments.map((row) => row.byokEstimatedUsd)),
+    coverage: usageCoverage(Number(ampUsd !== null), complete, segments.length),
+  };
+}
+
+function deliveryUsage(
+  state: State,
+  period: Bounds,
+  cohort: ReadonlyMap<string, Attribution>,
+  threads: ReturnType<typeof projectThread>[],
+  unknownMembership: string[],
+) {
+  const start = Date.parse(period.start);
+  const end = Date.parse(period.end);
+  return Object.entries(state.runs).flatMap(([ticket, run]) => {
+    if (run.kind !== "done" || run.acceptedAt === undefined) return [];
+    if (run.acceptedAt < start || run.acceptedAt > end) return [];
+    const rows = threads.filter(
+      ({ attribution }) =>
+        attribution.kind === "ticket" && attribution.ticket === ticket,
+    );
+    const unknownThreads = unknownMembership.filter((id) => {
+      const attribution = cohort.get(id);
+      return attribution?.kind === "ticket" && attribution.ticket === ticket;
+    }).length;
+    const coveredThreads = rows.filter(({ ampUsd }) => ampUsd !== null).length;
+    const completeThreads = rows.filter(
+      ({ coverage }) => coverage === "complete",
+    ).length;
+    return [
+      {
+        ticket,
+        revision: run.revision,
+        coverage: usageCoverage(
+          coveredThreads,
+          completeThreads,
+          rows.length + unknownThreads,
+        ),
+        coveredThreads,
+        eligibleThreads: rows.length,
+        unknownThreads,
+        ampUsd: sumObserved(rows.map(({ ampUsd }) => ampUsd)),
+        byokEstimatedUsd: sumObserved(
+          rows.map(({ byokEstimatedUsd }) => byokEstimatedUsd),
+        ),
+      },
+    ];
+  });
+}
+
 /** Sum covered intervals, not lifetime totals. Input rows are unique and ordered by time. */
 export function summarizeUsage(
   state: State,
+  events: MembershipEvent[],
   observations: UsageObservation[],
   period: ReturnType<typeof usagePeriod>,
 ) {
   const cohort = usageCohort(state);
+  const membership = membershipIntervals(cohort, events);
   const grouped = new Map<ThreadID, UsageObservation[]>();
   for (const row of observations) {
     const rows = grouped.get(row.thread) ?? [];
     rows.push(row);
     grouped.set(row.thread, rows);
   }
-  const threads = [...new Set([...cohort.keys(), ...grouped.keys()])]
+  const threads = [...cohort.keys()].sort().flatMap((thread) => {
+    const windows = (membership.get(thread) ?? []).flatMap((window) =>
+      intersect(window, period),
+    );
+    return windows.length
+      ? [
+          projectThread(
+            thread,
+            cohort.get(thread) ?? { kind: "unassigned" },
+            grouped.get(thread) ?? [],
+            windows,
+          ),
+        ]
+      : [];
+  });
+  const unknownMembership = [...new Set([...cohort.keys(), ...grouped.keys()])]
     .sort()
-    .map((thread) => {
-      const rows = grouped.get(thread) ?? [];
-      const parents = new Set(
-        rows.flatMap(({ parent }) => (parent ? [parent] : [])),
-      );
-      const [parent] = parents;
-      const inherited =
-        parent && parents.size === 1 ? cohort.get(parent) : undefined;
-      const attribution =
-        cohort.get(thread) ??
-        (inherited ? { ...inherited, parent } : { kind: "unassigned" });
-      return { thread, attribution, ...threadPeriod(rows, period) };
-    });
+    .filter((thread) => !membership.has(thread));
   const covered = threads.filter((row) => row.ampUsd !== null).length;
   const complete = threads.filter((row) => row.coverage === "complete").length;
   return {
     source: usageSource,
     period,
-    coverage: !covered
-      ? "missing"
-      : complete === threads.length
-        ? "complete"
-        : "partial",
+    coverage: usageCoverage(covered, complete, threads.length),
     coveredThreads: covered,
     completeThreads: complete,
     eligibleThreads: threads.length,
@@ -343,6 +517,14 @@ export function summarizeUsage(
     byokEstimatedUsd: sumObserved(threads.map((row) => row.byokEstimatedUsd)),
     byokCoverage:
       "unknown; list-price estimates exclude subscriptions and unsupported providers",
+    unknownMembership,
+    acceptedDeliveries: deliveryUsage(
+      state,
+      period,
+      cohort,
+      threads,
+      unknownMembership,
+    ),
     threads,
   };
 }

@@ -316,6 +316,11 @@ async function snapshotDatabase(root: string, directory: string) {
       if(integrity.length!==1 || integrity[0].integrity_check!=="ok") throw Error("Integrity check failed");
       const signature=${credentialSignature};
       const tables=db.query("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table'").all();
+      if(tables.some(({name})=>name==="usage_observations")) {
+        console.log("local-usage-table");
+        db.close();
+        process.exit(0);
+      }
       for(const {name} of tables) {
         const quoted='"'+name.replaceAll('"','""')+'"';
         for(const row of db.query("SELECT * FROM main."+quoted).iterate()) {
@@ -332,6 +337,10 @@ async function snapshotDatabase(root: string, directory: string) {
     database,
     snapshot,
   );
+  if (result === "local-usage-table")
+    throw new BackupRefusal(
+      "Factory state contains local usage observations; backup refused",
+    );
   if (result === "credential-signature")
     throw new BackupRefusal(
       "SQLite snapshot may contain credentials; backup refused",

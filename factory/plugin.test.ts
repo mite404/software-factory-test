@@ -54,12 +54,18 @@ test("usage collection requires the owning Foreman and a human approval for one 
     git(root, "init", "-q");
     const directory = join(root, ".git/factory");
     const storage = openPersistence(directory, []);
-    storage.commit(
-      { enabled: false, owner: "T-owner", runs: {} },
-      "factory",
-      "fixture",
-      "Ready",
-    );
+    const state: State = {
+      enabled: false,
+      owner: "T-owner",
+      runs: { A: { kind: "blocked", thread: "T-child", reason: "fixture" } },
+      foreman: {
+        notes: [],
+        handoffs: [],
+        children: { "T-child": { ticket: "A", role: "worker" } },
+      },
+    };
+    storage.commit(state, "factory", "started", "T-owner");
+    storage.commit(state, "A", "created", "T-child");
     storage.close();
     registerFactory(
       {
@@ -76,6 +82,7 @@ test("usage collection requires the owning Foreman and a human approval for one 
       openStore,
       {
         usageToken: () => "fixture-token",
+        usageOperator: "operator-fixture",
         usageFetch: async (url, init) => {
           requests.push(new Request(url, init));
           if (url.endsWith("/T-child/usage"))
@@ -96,13 +103,25 @@ test("usage collection requires the owning Foreman and a human approval for one 
       },
     );
     const request = { action: "collect-usage", thread: "T-owner" };
-    const context = (id: string, approved: boolean) =>
+    const context = (
+      id: string,
+      approved: boolean,
+      responder = "operator-fixture",
+    ) =>
       ({
         thread: { id },
         ui: {
-          async confirm(options: PluginConfirmOptions) {
+          async confirm(
+            options: PluginConfirmOptions & {
+              onAnswered?(answer: {
+                responder: { userID: string } | undefined;
+              }): void;
+            },
+          ) {
             expect(options.requireHuman).toBe(true);
-            expect(options.message).toContain("T-owner");
+            options.onAnswered?.({
+              responder: responder ? { userID: responder } : undefined,
+            });
             return approved;
           },
         },
@@ -116,16 +135,21 @@ test("usage collection requires the owning Foreman and a human approval for one 
       /human confirmation/,
     );
     await rejects(
-      execute(
-        { ...request, thread: "T-child", usageParent: "T-outside" },
-        context("T-owner", true),
-      ),
-      /known native parent/,
+      execute(request, context("T-owner", true, "contributor-fixture")),
+      /authorized operator/,
+    );
+    await rejects(
+      execute(request, context("T-owner", true, "")),
+      /authorized operator/,
+    );
+    await rejects(
+      execute({ ...request, thread: "T-outside" }, context("T-owner", true)),
+      /native factory thread/,
     );
     expect(requests).toHaveLength(0);
+    const stateBefore = await readFile(join(directory, "state.sqlite"));
     const collected = await execute(request, context("T-owner", true));
-    expect(collected).toContain("missing-or-expired");
-    expect(collected).not.toContain("never echo this");
+    expect(JSON.parse(collected)).toEqual({ retained: true });
     expect(
       requests.map((req) => [
         req.method,
@@ -140,35 +164,49 @@ test("usage collection requires the owning Foreman and a human approval for one 
       ],
     ]);
     expect(
-      await execute(
-        { ...request, thread: "T-child", usageParent: "T-owner" },
-        context("T-owner", true),
+      JSON.parse(
+        await execute(
+          { ...request, thread: "T-child" },
+          context("T-owner", true),
+        ),
       ),
-    ).toContain('"kind":"observed"');
+    ).toEqual({ retained: true });
+    expect(await readFile(join(directory, "state.sqlite"))).toEqual(
+      stateBefore,
+    );
+    await rejects(
+      execute({ action: "usage-report" }, context("T-owner", true)),
+      /Unknown action/,
+    );
     const report = JSON.parse(
-      await execute(
-        {
-          action: "usage-report",
-          usageStart: "2020-01-01T00:00:00.000Z",
-          usageEnd: "2099-01-01T00:00:00.000Z",
-        },
-        context("T-owner", false),
+      execFileSync(
+        process.execPath,
+        [
+          join(import.meta.dir, "usage-report.ts"),
+          "2020-01-01T00:00:00.000Z",
+          "2099-01-01T00:00:00.000Z",
+        ],
+        { cwd: root, encoding: "utf8" },
       ),
     );
     expect(report.threads).toMatchObject([
       {
         thread: "T-child",
-        attribution: { kind: "shared", parent: "T-owner" },
-        lastObserved: { result: { usage: { usage: 0.375 } } },
+        attribution: { kind: "ticket", ticket: "A" },
+        segments: [{ lastObserved: { result: { usage: { usage: 0.375 } } } }],
         ampUsd: null,
       },
       {
         thread: "T-owner",
-        latest: { kind: "missing-or-expired" },
+        segments: [{ latest: { kind: "missing-or-expired" } }],
         ampUsd: null,
       },
     ]);
     expect(JSON.stringify(report)).not.toContain("never retain this");
+    expect(JSON.stringify(report)).not.toContain("never echo this");
+    expect(
+      (await Bun.file(join(directory, "usage.sqlite")).stat()).mode & 0o777,
+    ).toBe(0o600);
     const dashboard = startDashboard({ root, port: 0 });
     try {
       const before = await readFile(join(directory, "state.sqlite"));
