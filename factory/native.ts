@@ -12,7 +12,9 @@ import {
   constants,
   existsSync,
   lstatSync,
+  mkdirSync,
   readFileSync,
+  writeFileSync,
 } from "node:fs";
 import {
   lstat,
@@ -54,6 +56,7 @@ import {
   withinDiscoveryScope,
 } from "./discovery";
 import type { Executor } from "./executor";
+import { cleanVerifier, stageVerifier } from "./verifier";
 import type { DeliveryIntent } from "./delivery";
 import { greenMergeCheck, type readPullRequest } from "./github";
 import {
@@ -1493,6 +1496,7 @@ function verify(
   timeout = gateTimeoutMs,
   onSpawn?: (pid: number, timeoutMs: number) => void,
   log?: string,
+  launcher?: string[],
 ) {
   return new Promise<{
     status: number | null;
@@ -1500,25 +1504,28 @@ function verify(
     stderr: string;
     error: Error | null;
     timedOut: boolean;
+    changed?: boolean;
+    unavailable?: boolean;
   }>((resolve) => {
     let stdout = "";
     let stderr = "";
     let failure: Error | null = null;
     let timedOut = false;
     const child = spawn(
-      "bash",
+      launcher ? "/bin/bash" : "bash",
       [
         "--noprofile",
         "--norc",
         "-c",
         // Both socket stdin and inherited SSH client markers trigger Bash's remote startup.
-        `${onSpawn ? "read -r ready && " : ""}exec env -u SSH_CLIENT -u SSH2_CLIENT bash -lc "$1" </dev/null`,
+        `${onSpawn ? "read -r ready && " : ""}${launcher ? 'exec "$@"' : 'exec env -u SSH_CLIENT -u SSH2_CLIENT bash -lc "$1"'} </dev/null`,
         "factory-command",
-        command,
+        ...(launcher ?? [command]),
       ],
       {
         cwd: worktree,
         detached: true,
+        ...(launcher ? { env: { PATH: "/usr/bin:/bin" } } : {}),
       },
     );
     function stop(error: Error) {
@@ -1619,6 +1626,157 @@ function reviewIdentity(root: string, worktree: string, review: Review) {
 }
 
 type CommandResult = Awaited<ReturnType<typeof verify>>;
+type Verify = (
+  worktree: string,
+  command: string,
+  timeout?: number,
+  onSpawn?: (pid: number, timeoutMs: number) => void,
+  log?: string,
+) => Promise<CommandResult>;
+
+function verifierDirectory(directory: string) {
+  return join(directory, "isolated-verifier");
+}
+
+async function waitForVerifier(pid: number | undefined) {
+  if (pid === undefined) return;
+  const deadline = performance.now() + 10_000;
+  while (processGroupAlive(pid)) {
+    // The outer namespace's init remains in this group until its descendants die.
+    // A zombie can keep the group present after the namespace has been destroyed.
+    const members = execFileSync("/usr/bin/ps", ["-eo", "pgid=,stat="], {
+      env: { PATH: "/usr/bin:/bin" },
+      encoding: "utf8",
+      timeout: 2_000,
+    });
+    if (
+      !members.split("\n").some((line) => {
+        const [group, status] = line.trim().split(/\s+/);
+        return Number(group) === pid && !status?.startsWith("Z");
+      })
+    )
+      return;
+    if (performance.now() >= deadline)
+      throw new Error("Isolated verifier process group is still live");
+    await Bun.sleep(25);
+  }
+}
+
+async function recoverVerifier(directory: string) {
+  const session = verifierDirectory(directory);
+  if (!existsSync(session)) return;
+  const marker = join(session, "supervisor");
+  if (existsSync(marker)) {
+    const [savedPid, start] = readFileSync(marker, "utf8").split(" ");
+    const pid = Number(savedPid);
+    if (!Number.isSafeInteger(pid) || pid <= 1 || !start)
+      throw new Error("Invalid isolated verifier process identity");
+    if (processStart(pid) === start) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    await waitForVerifier(pid);
+  }
+  cleanVerifier(session);
+}
+
+function recordVerifierSupervisor(session: string, pid: number) {
+  const start = processStart(pid);
+  if (!start)
+    throw new Error("Cannot persist isolated verifier process identity");
+  writeFileSync(join(session, "supervisor"), `${pid} ${start}`);
+}
+
+function verifierLaunchFailed(result: CommandResult, started: boolean) {
+  return !started && !result.timedOut;
+}
+
+async function withVerifier<T>(
+  directory: string,
+  worktree: string,
+  revision: string,
+  run: (command: Verify) => Promise<T>,
+) {
+  const rootfs = process.env.FACTORY_VERIFIER_ROOTFS;
+  if (rootfs === undefined) return run(verify);
+  const session = verifierDirectory(directory);
+  mkdirSync(session, { mode: 0o700 });
+  try {
+    let isolated: ReturnType<typeof stageVerifier> | undefined;
+    let changed = false;
+    let unavailable = false;
+    return await run(async (_worktree, cmd, timeout, onSpawn, log) => {
+      const refused = (error: unknown): CommandResult => ({
+        status: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        changed,
+        unavailable: !changed,
+        error: new Error(`Isolated verifier: ${String(error)}`),
+      });
+      try {
+        if (unavailable)
+          return refused(
+            "previous isolated command could not launch or settle",
+          );
+        isolated ??= stageVerifier(
+          session,
+          worktree,
+          revision,
+          rootfs,
+          process.env.FACTORY_VERIFIER_CACHE,
+        );
+        if (changed || !isolated.intact()) {
+          changed = true;
+          return refused("checkout no longer matches the pinned candidate");
+        }
+        let supervisor: number | undefined;
+        const result = await verify(
+          session,
+          cmd,
+          timeout,
+          (pid, timeoutMs) => {
+            recordVerifierSupervisor(session, pid);
+            supervisor = pid;
+            onSpawn?.(pid, timeoutMs);
+          },
+          log,
+          isolated.launch(cmd),
+        );
+        await waitForVerifier(supervisor);
+        cleanVerifier(session, false);
+        if (verifierLaunchFailed(result, isolated.started())) {
+          unavailable = true;
+          return {
+            ...result,
+            status: null,
+            unavailable,
+            error:
+              result.error ??
+              new Error("OCI launcher did not start the candidate"),
+          };
+        }
+        changed = !isolated.intact();
+        return changed
+          ? {
+              ...result,
+              changed,
+              stderr: `${result.stderr}\nIsolated checkout changed from pinned candidate ${revision}\n`,
+            }
+          : result;
+      } catch (error) {
+        unavailable = true;
+        return refused(error);
+      }
+    });
+  } finally {
+    await recoverVerifier(directory);
+  }
+}
 type CheckRun = CheckStatus & {
   command: string;
   capability?: VerificationCapability & {
@@ -1632,7 +1790,9 @@ type CheckRun = CheckStatus & {
 type GateResult = CommandResult & { checks?: CheckRun[] };
 
 function fullGateResult(result: GateResult, intact: boolean) {
-  return result.status === 0 && !result.error && intact ? "passed" : "failed";
+  return result.status === 0 && !result.error && !result.changed && intact
+    ? "passed"
+    : "failed";
 }
 
 function fullGateEvidenceOutcome(
@@ -1640,7 +1800,7 @@ function fullGateEvidenceOutcome(
   result: GateResult,
 ) {
   if (status === "passed") return "gate-passed";
-  return status === "stale" || result.status === 0
+  return status === "stale" || result.changed || result.status === 0
     ? "post-gate-changed"
     : "gate-failed";
 }
@@ -1674,10 +1834,11 @@ async function resolveCapability(
   worktree: string,
   check: Check,
   onSpawn?: (pid: number, timeoutMs: number) => void,
+  command: Verify = verify,
 ) {
   if (!check.capability) return undefined;
   const { tool, versionArgs, coverage } = check.capability;
-  const probe = await verify(
+  const probe = await command(
     worktree,
     `tool=$(type -P -- ${shellArgument(tool)}) || { printf '%s\\n' ${shellArgument(`Required executable unavailable: ${tool}`)} >&2; exit 127; }; printf '%s\\n' "$tool"; "$tool" ${versionArgs.map(shellArgument).join(" ")} 2>&1`,
     Math.min(check.timeoutMs, 30_000),
@@ -1686,7 +1847,8 @@ async function resolveCapability(
   const newline = probe.stdout.indexOf("\n");
   const executable = newline < 0 ? null : probe.stdout.slice(0, newline);
   const version = newline < 0 ? "" : probe.stdout.slice(newline + 1).trim();
-  const available = probe.status === 0 && !!executable && !!version;
+  const available =
+    probe.status === 0 && !probe.changed && !!executable && !!version;
   return {
     capability: {
       tool,
@@ -1728,15 +1890,16 @@ async function runChecks(
   worktree: string,
   checks: Check[],
   onSpawn: (pid: number, timeoutMs: number) => void,
+  execute: Verify,
 ): Promise<GateResult> {
   const runs: CheckRun[] = [];
   for (const check of checks) {
     const { name, command, required, timeoutMs } = check;
     const started = performance.now();
-    const resolved = await resolveCapability(worktree, check, onSpawn);
+    const resolved = await resolveCapability(worktree, check, onSpawn, execute);
     const result =
       resolved?.failure ??
-      (await verify(worktree, command, timeoutMs, onSpawn));
+      (await execute(worktree, command, timeoutMs, onSpawn));
     const status = checkStatus(result);
     const durationMs = Math.round(performance.now() - started);
     runs.push({
@@ -1751,13 +1914,18 @@ async function runChecks(
   }
   // The pass rule: every required check passed. A timed-out or killed one has no status, so like
   // a flat gate's timeout it is not rerun.
+  const changed = runs.some((run) => run.result.changed);
+  const unavailable = runs.some((run) => run.result.unavailable);
   const failed = runs.filter((run) => run.required && run.status !== "pass");
   return {
-    status: !failed.length
-      ? 0
-      : failed.some((run) => run.result.status === null)
-        ? null
-        : failed[0]!.result.status,
+    ...(changed ? { changed } : {}),
+    status: unavailable
+      ? null
+      : !failed.length
+        ? 0
+        : failed.some((run) => run.result.status === null)
+          ? null
+          : failed[0]!.result.status,
     stdout: runs
       .map(
         ({ name, required, status, durationMs, result }) =>
@@ -1773,7 +1941,7 @@ async function runChecks(
 
 function checkStatus(result: CommandResult): CheckStatus["status"] {
   if (result.timedOut) return "timeout";
-  return result.status === 0 ? "pass" : "fail";
+  return result.status === 0 && !result.changed ? "pass" : "fail";
 }
 
 // Each check's public status goes on the run; a flat command is the one required check `verify`.
@@ -2071,11 +2239,12 @@ async function verifyGate(
   pinned: DefinitionPin,
   log: string,
   onSpawn: (pid: number, timeoutMs: number) => void,
+  execute: Verify,
 ): Promise<GateResult> {
   // The command waits until onSpawn has saved its process group.
   const result = pinned.checks
-    ? await runChecks(worktree, pinned.checks, onSpawn)
-    : await verify(worktree, pinned.verify, undefined, onSpawn);
+    ? await runChecks(worktree, pinned.checks, onSpawn, execute)
+    : await execute(worktree, pinned.verify, undefined, onSpawn);
   await writeFile(log, gateLog(result));
   return result;
 }
@@ -2086,9 +2255,10 @@ async function prepareFullGate(
   revision: string,
   log: string,
   onSpawn: (pid: number, timeoutMs: number) => void,
+  execute: Verify,
 ) {
   if (!pin.setup) return;
-  const result = await verify(
+  const result = await execute(
     worktree,
     pin.setup.command,
     pin.setup.timeoutMs,
@@ -2158,6 +2328,7 @@ function shouldRerunGate(
   revision: string,
 ) {
   return (
+    !result.changed &&
     result.status !== null &&
     result.status !== 0 &&
     cleanCandidate(run, revision)
@@ -2169,6 +2340,7 @@ function candidateGateOutcome(
   path: string,
   revision: string,
 ): GateOutcome {
+  if (result.changed) return "post-gate-changed";
   if (result.status !== 0) return "gate-failed";
   return unchanged(path, revision) ? "gate-passed" : "post-gate-changed";
 }
@@ -2211,7 +2383,11 @@ async function candidateEvidence(
   const record = evidenceFor(run, revision);
   const reported = reportEvidence(run, revision, report);
   let gateKind: Evidence["kind"] = landing ? "landing-gate" : "gate";
-  let result = await verifyGate(run.worktree, pinned, log, gate.started);
+  const executeGate = (path: string) =>
+    withVerifier(directory, run.worktree, revision, (execute) =>
+      verifyGate(run.worktree, pinned, path, gate.started, execute),
+    );
+  let result = await executeGate(log);
   let rerunLog: string | null = null;
   if (shouldRerunGate(result, run, revision)) {
     await writeGateExcerpt(log, "gate-failed", result);
@@ -2226,7 +2402,7 @@ async function candidateEvidence(
     ]);
     gateKind = landing ? "landing-gate-rerun" : "gate-rerun";
     rerunLog = join(directory, `${task.id}-${run.attempt}.rerun.log`);
-    result = await verifyGate(run.worktree, pinned, rerunLog, gate.started);
+    result = await executeGate(rerunLog);
   }
   const outcome = candidateGateOutcome(result, run.worktree, revision);
   run.checks = recordChecks(
@@ -3891,6 +4067,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           }
         }
       }
+      await recoverVerifier(directory);
       retireInterruptedGates();
       retireInterruptedFullGates();
       function retireInterruptedFullGates() {
@@ -5291,15 +5468,21 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           requireWorktree(root, worktree);
           if (git(worktree, "rev-parse", "HEAD") !== base)
             throw new Error("Preparation worktree revision changed");
-          const result = await verify(
+          const result = await withVerifier(
+            directory,
             worktree,
-            run.command,
-            run.timeoutMs,
-            (pid) => {
-              run.pid = pid;
-              commit(task.id, "setup-spawned", JSON.stringify(run));
-            },
-            run.log,
+            base,
+            (execute) =>
+              execute(
+                worktree,
+                run.command,
+                run.timeoutMs,
+                (pid) => {
+                  run.pid = pid;
+                  commit(task.id, "setup-spawned", JSON.stringify(run));
+                },
+                run.log,
+              ),
           );
           delete run.pid;
           commit(task.id, "setup-finished", run.log);
@@ -5307,7 +5490,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             run.log,
             `${await readFile(run.log, "utf8")}\nStatus: ${result.status}\n${result.error ?? ""}`,
           );
-          if (result.status !== 0)
+          if (fullGateResult(result, true) === "failed")
             throw new Error(
               `Setup failed (${result.status ?? result.error}): ${run.log}`,
             );
@@ -5958,15 +6141,27 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           };
           recordFullGate(ticket, run.fullGate);
         };
-        const setupFailure = await prepareFullGate(
+        const { setupFailure, result } = await withVerifier(
+          directory,
           worktree,
-          pin,
           revision,
-          log,
-          started,
+          async (execute) => {
+            const setupFailure = await prepareFullGate(
+              worktree,
+              pin,
+              revision,
+              log,
+              started,
+              execute,
+            );
+            return {
+              setupFailure,
+              result:
+                setupFailure ??
+                (await verifyGate(worktree, pin, log, started, execute)),
+            };
+          },
         );
-        const result =
-          setupFailure ?? (await verifyGate(worktree, pin, log, started));
         const intact = unchanged(worktree, gate.revision);
         removeFullWorktree(attempt.id);
         const status = unchanged(root, gate.revision)

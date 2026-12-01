@@ -7,7 +7,7 @@
 - Initial priority: P1
 - Effort: Large
 - Risk: high; the verifier controls exact-candidate acceptance evidence and failure recovery.
-- Depends on: coordinator-owned integrity checks on the isolated checkout. Blocks v1-ticket20.
+- Status: local opt-in implementation; not rolled out. `v1-ticket20` remains blocked.
 - Planned at: `30a3d5f267894108beaf62960cd1143850a84ef1`, 2026-12-01.
 - Local path: `docs/feats/verifier-isolation/F047-isolate-native-verifier.md`
 
@@ -24,9 +24,32 @@ the executor for worker and reviewer threads. In a disposable repo, the schedule
 gate passed on the exact fixture commit after candidate code read both an inherited synthetic
 credential and a mode-0600 synthetic usage file during setup, the probe, and the check.
 
-The operator selected the coordinating thread's built-in Amp orb and approved a disposable
-rootless OCI prototype. It ran the native scheduled gate without sudo as uid 1000 on the same
-orb class. The prototype is not installed and does not change production execution.
+The operator selected the coordinating thread's built-in Amp orb. The first rootless OCI
+prototype ran without sudo as uid 1000 on the same orb class. Its false green, recorded below,
+motivated the local implementation. Neither the prototype nor the implementation was rolled out.
+
+### Local native integration
+
+The trusted coordinator can set `FACTORY_VERIFIER_ROOTFS` to an absolute, prepared Linux root
+filesystem outside the candidate checkout. It must have `/work` and, if a cache is used,
+`/cache` mountpoints. `FACTORY_VERIFIER_CACHE` optionally names an absolute, approved offline Bun
+cache. The verifier copies it per gate so candidate writes cannot poison the source. Do not put
+coordinator data in either input. With no rootfs configured, existing behavior is unchanged.
+An invalid configured rootfs fails closed; there is no fallback for an opted-in gate.
+
+The coordinator stages the pinned revision and keeps Git metadata outside the writable checkout.
+OCI mounts that metadata read-only, with temporary `hooks` and `info` directories for dependency
+installation. The coordinator checks Git identity and tracked and unignored state before and
+after each command, including advisory checks. A tracked change records `post-gate-changed` and
+blocks acceptance even when the isolated command exits zero and the host checkout is untouched.
+Full-gate setup can leave ignored outputs for its checks. Pre-dispatch setup is also isolated;
+its outputs do not transfer into the worker's checkout. Install-time tool discovery is a
+separate operator preflight and should only run against a trusted checkout.
+
+The coordinator records the outer supervisor identity before releasing the launcher. On a
+timeout or restart it stops that process group and waits for the outer PID namespace to exit
+before removing OCI state. It does not signal a PID from runc's namespace-relative state file.
+If teardown cannot be confirmed, the gate cannot publish a pass. Usage remains disabled.
 
 ### Prototype evidence (2026-12-01)
 
@@ -83,9 +106,8 @@ and dependency access it needs. The coordinator owns gate identity, logs, eviden
   and the retry path. Preserve their pinned commands, deadlines, and failure semantics.
 - Out: usage collection and retention, real credentials, production enablement, provisioning,
   deployment, shared infrastructure, and worker or reviewer placement changes.
-- Blocker: bind the isolated checkout's identity and post-command integrity to the real gate
-  result, not to the unchanged coordinator worktree. Reject the tracked-mutation control with
-  the existing evidence and failure semantics. Retire OCI state after timeout or restart.
+- Keep the isolated checkout's post-command integrity bound to the gate result and retire OCI
+  state on settlement and restart. Do not activate the verifier as part of this ticket.
 - No same-identity fallback. Leave usage collection disabled until the integrated gate proves
   both isolation and exact-candidate integrity.
 
