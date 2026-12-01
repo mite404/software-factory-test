@@ -245,10 +245,12 @@ New required pipeline stories are tracked separately from the accepted pre-accep
 - F18, coordinator-owned remote monitoring, P0 when publication is enabled, depends on F12 and F15.
   Implement durable push/PR correlation, native subscription reconciliation and original-owner
   repair under AC37-AC40. Local-only execution stays unchanged.
-  [Local ticket](feats/remote-monitoring/remote-monitoring-ticket1.md). Status: not implemented.
+  [Local ticket](feats/done/remote-monitoring-ticket1.md). Implementation merged in
+  [PR #117](https://github.com/mite404/software-factory-test/pull/117); no production rollout.
 
-Use [v1-execution.md](v1-execution.md) as the sole dispatch order. Do not recreate accepted setup,
-worker effort, review, escalation, launcher, privacy, backup-command, or dashboard-integration work.
+Use [v1-execution.md](v1-execution.md) for intake planning and the SQLite queue for the post-merge
+handoff. Do not recreate accepted setup, worker effort, review, escalation, launcher, privacy,
+backup-command, or dashboard-integration work.
 Keep existing checks when extending those capabilities. F13 needs stored delivery and usage
 evidence before charts; F11 still requires preservation and replacement restore before retirement.
 

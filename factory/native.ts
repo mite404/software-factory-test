@@ -2025,6 +2025,42 @@ function publicationForTicket(state: State, ticket: string) {
   return rows && Object.hasOwn(rows, ticket) ? rows[ticket] : undefined;
 }
 
+function prerequisitesVerified(
+  state: State,
+  task: Task,
+  freshlyVerified: (
+    publication: Publication,
+    run: Run | undefined,
+  ) => boolean = () => false,
+) {
+  return task.after.every((id) => {
+    const run = state.runs[id];
+    const publication = publicationForTicket(state, id);
+    return (
+      fullyVerified(run, publication) &&
+      (!publication ||
+        (run?.kind === "done" && !!run.merge) ||
+        freshlyVerified(publication, run))
+    );
+  });
+}
+
+function mergeReceipt({ state, tickets }: ReturnType<typeof openPersistence>) {
+  const next = tickets.find(
+    (task) =>
+      !Object.hasOwn(state.runs, task.id) && prerequisitesVerified(state, task),
+  );
+  return {
+    ...state,
+    nextTicket: next
+      ? {
+          id: next.id,
+          action: next.intake === "planned" ? "admit" : "reconcile",
+        }
+      : null,
+  };
+}
+
 function shellArgument(value: string) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -5818,27 +5854,23 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         return laneField(state.runs[task.id] ?? taskLane(task));
       }
 
-      function prerequisitesVerified(task: Task) {
-        return task.after.every((id) => {
-          const run = state.runs[id];
-          const publication = publicationForTicket(state, id);
-          return (
-            fullyVerified(run, publication) &&
-            (!publication ||
-              (run?.kind === "done" && !!run.merge) ||
-              (remoteEvidenceRefreshed &&
-                publicationMatches(
-                  publication,
-                  run,
-                  state.owner,
-                  host.remoteMonitoring?.repository,
-                )))
-          );
-        });
+      function dispatchPrerequisitesVerified(task: Task) {
+        return prerequisitesVerified(
+          state,
+          task,
+          (publication, run) =>
+            remoteEvidenceRefreshed &&
+            publicationMatches(
+              publication,
+              run,
+              state.owner,
+              host.remoteMonitoring?.repository,
+            ),
+        );
       }
 
       function requirePrerequisites(task: Task) {
-        if (!prerequisitesVerified(task))
+        if (!dispatchPrerequisitesVerified(task))
           throw new Error("Native worker dispatch is held by prerequisites");
       }
 
@@ -5847,7 +5879,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           task.intake !== "planned" &&
           !fullGateBarrier() &&
           !state.runs[task.id] &&
-          prerequisitesVerified(task) &&
+          dispatchPrerequisitesVerified(task) &&
           (!task.lane || !!config.lightWorker) &&
           !laneHeld(
             state.runs,
@@ -5954,7 +5986,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const run = state.runs[task.id];
           if (
             !admitsRun(run, "retry-setup") ||
-            !prerequisitesVerified(task) ||
+            !dispatchPrerequisitesVerified(task) ||
             laneHeld(state.runs, runLane(run), "retry-setup", twoLanes, task.id)
           )
             continue;
@@ -7395,8 +7427,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     return review?.revision === publication.revision && review.finding === null;
   }
 
-  /** Record an owner's verified merge without lifecycle or watchdog effects. @throws On invalid evidence, conflicts, or failed I/O. */
-  function recordMerge(request: unknown, owner?: ThreadID): Promise<State> {
+  /** Record an owner's verified merge and report the next saved ticket without dispatch.
+   * @throws On invalid evidence, conflicts, or failed I/O. */
+  function recordMerge(request: unknown, owner?: ThreadID) {
     const result = pending
       .catch(() => {})
       .then(() =>
@@ -7420,7 +7453,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
                 run.merge.commit) !== detail
             )
               throw new Error("Conflicting merge record");
-            return state;
+            return mergeReceipt(persistence);
           }
           const binding = mergePublication(state, ticket, pr, owner);
           const at = verifyMerge(root, run, commit, renames);
@@ -7433,7 +7466,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           if (binding) confirmMergedPublication(binding.publication, pr);
           run.merge = { pr, commit, at, evidence };
           persistence.commit(state, ticket, "merge-recorded", detail);
-          return state;
+          return mergeReceipt(persistence);
         }),
       );
     pending = result;
@@ -7449,8 +7482,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     };
   }
 
-  /** Record an owner's externally landed candidate without dispatch or watchdog effects. @throws On stale incidents, invalid proof, conflicts, or failed I/O. */
-  function recordLanding(request: unknown, owner?: ThreadID): Promise<State> {
+  /** Record an owner's externally landed candidate and report the next saved ticket without dispatch.
+   * @throws On stale incidents, invalid proof, conflicts, or failed I/O. */
+  function recordLanding(request: unknown, owner?: ThreadID) {
     const result = pending
       .catch(() => {})
       .then(() =>
@@ -7473,7 +7507,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           if (run?.kind === "done") {
             if (persistence.lastEvent(ticket, "landed-outside") !== detail)
               throw new Error("Conflicting landing record");
-            return state;
+            return mergeReceipt(persistence);
           }
           state.runs[ticket] = verifiedLanding(
             root,
@@ -7483,7 +7517,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             owner,
           );
           persistence.commit(state, ticket, "landed-outside", detail);
-          return state;
+          return mergeReceipt(persistence);
         }),
       );
     pending = result;

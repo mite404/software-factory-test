@@ -41,7 +41,7 @@ In dispatch order.
 | [v1-ticket13](feats/v1/v1-ticket13.md) | Workbench evidence and actual lifecycle | 0/3 |
 | [post-landing-review-ticket1](feats/post-landing-review/post-landing-review-ticket1.md) | One conditional review stage | 0/5 |
 | [native-discovery-ticket1](feats/native-discovery/native-discovery-ticket1.md) | Bounded evidence-backed intake | 0/5 |
-| [remote-monitoring-ticket1](feats/remote-monitoring/remote-monitoring-ticket1.md) | Durable coordinator CI ownership | 0/5 |
+| [remote-monitoring-ticket1](feats/done/remote-monitoring-ticket1.md) | Durable coordinator CI ownership | 5/5 |
 | [v1-ticket17](feats/v1/v1-ticket17.md) | Preservation-gated worker retirement | 0/3 |
 | [v1-ticket18](feats/v1/v1-ticket18.md) | Delivery and reliability measures | 0/3 |
 | [v1-ticket19](feats/v1/v1-ticket19.md) | Versioned evidence scorecards | 0/3 |

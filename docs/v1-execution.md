@@ -80,7 +80,7 @@ prerequisites, not permission to dispatch every draft against today's base.
 | [v1-ticket13](feats/v1/v1-ticket13.md)                                                   | Workbench evidence and actual lifecycle                   | v1-ticket23                                                              | F08, AC17, AC20                           |
 | [post-landing-review-ticket1](feats/post-landing-review/post-landing-review-ticket1.md)  | One conditional review stage                              | scheduled-gates-ticket1                                                  | F16, R7, AC4, AC11                        |
 | [native-discovery-ticket1](feats/native-discovery/native-discovery-ticket1.md)           | Bounded evidence-backed intake                            | v1-ticket5, v1-ticket12                                                  | F17, R2-R4, AC1-AC12                      |
-| [remote-monitoring-ticket1](feats/remote-monitoring/remote-monitoring-ticket1.md)        | Durable coordinator CI ownership                          | scheduled-gates-ticket1, v1-ticket12                                     | F18, AC37-AC40                            |
+| [remote-monitoring-ticket1](feats/done/remote-monitoring-ticket1.md)                     | Durable coordinator CI ownership                          | scheduled-gates-ticket1, v1-ticket12                                     | F18, AC37-AC40                            |
 | [v1-ticket17](feats/v1/v1-ticket17.md)                                                   | Preservation-gated worker retirement                      | v1-ticket5, v1-ticket6, v1-ticket8, v1-ticket9                           | F11, AC24                                 |
 | [v1-ticket18](feats/v1/v1-ticket18.md)                                                   | Delivery and reliability measures                         | scheduled-gates-ticket1, remote-monitoring-ticket1, v1-ticket4           | F13, AC30-AC31, AC34                      |
 | [v1-ticket19](feats/v1/v1-ticket19.md)                                                   | Versioned evidence scorecards                             | v1-ticket11, v1-ticket18                                                 | F13, AC32                                 |
@@ -92,12 +92,11 @@ prerequisites, not permission to dispatch every draft against today's base.
 
 ## Runtime admission
 
-This ordered backlog is not the runtime queue. Until planned-intake-ticket1 lands, copying draft
-units into `.factory-tickets.json` would make them dispatchable. Retain accepted records. Integrate
-accepted v1-ticket2 without redispatching implementation, then admit each newly scoped ready unit
-in the order above. Never change an active candidate's pinned base. Frontend entries are not next.
-After planned intake is accepted, persist all remaining units as planned under these canonical IDs.
-Promotion still needs a Foreman admission decision and accepted prerequisites.
+This ordered backlog informs intake but is not the runtime queue. Save newly scoped units as
+planned under their canonical IDs. After recording a merge, use the receipt's `nextTicket` from
+SQLite, not this table or Markdown checkboxes. Retain accepted records. Promotion still needs a
+Foreman admission decision and accepted prerequisites. Never change an active candidate's pinned
+base.
 
 ## Execution contract shared by these tickets
 

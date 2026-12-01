@@ -1529,6 +1529,14 @@ historical records remain unchanged and repeat-safe without a decision.
 Recording works while paused, preserves the enabled state, and never dispatches work or changes
 watchdog schedules. Backfill older accepted tickets once from their pull request records.
 
+Both recording actions return `nextTicket` from the saved SQLite queue in its stored order, even
+on a repeat. It names the first ticket without a run whose prerequisites have durable proof, or
+is `null` when none qualifies. For an open publication, ordinary reconciliation must refresh
+remote proof before dispatch, so the receipt does not count that publication. The suggested
+action is `admit` for a planned ticket and `reconcile` otherwise. This is a queue hint, not an
+admission, a lane reservation, or a substitute for the normal dispatch checks. Markdown ticket
+files document scope; only tickets already saved to SQLite participate in this lookup.
+
 Each task in `/api/status` includes `merge: { pr, url, commit, at }` or `merge: null`. The URL comes
 only from the root branch's configured GitHub remote and the validated number. HTTPS and SSH
 GitHub.com remotes produce `https://github.com/<owner>/<repo>/pull/<pr>`; other remotes produce

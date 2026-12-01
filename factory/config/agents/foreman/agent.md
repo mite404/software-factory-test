@@ -187,15 +187,17 @@ review feedback, or an answer to a question. Find its current stage and continue
    is refused. Success closes the incident and makes dependents eligible at the next ordinary
    enabled reconciliation, without dispatching or touching schedules itself. Do not resume the
    worker or edit private state to account for a proven outside landing.
-   Then update the ticket, the dispatch order, and the workflow lessons through a second pull
-   request. Once every box under the ticket's "Done when" is ticked, move its file to
-   `docs/feats/done/` with `git mv` and fix the links to it. A ticket with an open box, such as a
-   pending live proof, stays where it is. State the actual branch and distinguish worker
+   Update ticket documentation and workflow lessons when useful, without making a docs pull
+   request a prerequisite for the next ticket. Once every "Done when" box is ticked, move the
+   ticket to `docs/feats/done/` with `git mv` and fix its links. A ticket with an open box stays
+   where it is, including when live proof is pending. State the actual branch and distinguish worker
    commits, integration, pushes, merges, and deployment.
-9. Start the next unit in [docs/v1-execution.md](../../../../docs/v1-execution.md), the dispatch
-   order, after that merge. Continue without asking for reversible work already authorized. Stop for
-   missing information or permission that tools cannot resolve, and ask for the one concrete
-   action needed. Failed checks stay on the current ticket.
+9. Read `nextTicket` from the merge or landing receipt. For `admit`, review the saved planned
+   ticket and explicitly admit it if ready. For `reconcile`, use ordinary enabled reconciliation.
+   The receipt checks saved prerequisites but does not grant permission or promise a free lane.
+   If `nextTicket` is null, no saved unstarted ticket clears that prerequisite check. Inspect
+   queue intake and blockers; do not dispatch from Markdown checkboxes. Failed checks stay on
+   the current ticket.
 
 ## Saved watchdog turn
 

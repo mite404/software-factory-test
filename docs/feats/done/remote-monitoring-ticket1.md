@@ -8,9 +8,10 @@
 - Risk: elevated; a successful push without monitoring must not appear fully verified.
 - Depends on: F12 capabilities, F15 scheduled gates, and serialized native integration.
 - Planned at: `e0ceef3f29e5884c0700be855edb9f28084966a4`, 2026-11-13.
-- Local path: `docs/feats/remote-monitoring/remote-monitoring-ticket1.md`
-- Backlog: F18. Production publication remains unauthorized. The operator approved an isolated
-  trial in `mite404/test` and removed live comment delivery from acceptance.
+- Local path: `docs/feats/done/remote-monitoring-ticket1.md`
+- Backlog: F18. Implementation merged in [PR #117][delivery-pr]. Production publication remains
+  unauthorized. The operator approved an isolated trial in `mite404/test` and removed live
+  comment delivery from acceptance.
 
 ## Why this matters
 
@@ -92,8 +93,11 @@ PR head. A merged PR uses terminal CI and review evidence instead of requiring a
 Handoff retains terminal proof. Connected reconciliation refreshes open publication evidence
 before dispatching dependents and retries a blocked setup by ID without resuming a paused watch.
 
-Acceptance still requires a clean cold review of the final candidate. The disposable trial
-above records which restart paths ran against the real Amp connection.
+The final candidate passed cold review, 708 local tests, and the exact-head GitHub `quality`
+check before [PR #117][delivery-pr] merged. The disposable trial above records which restart
+paths ran against the real Amp connection; production rollout was not part of that proof.
+
+[delivery-pr]: https://github.com/mite404/software-factory-test/pull/117
 
 ## Why this approach?
 
@@ -138,8 +142,8 @@ inspect supported subscription parameters and recovery reads through the accepte
 
 ## Done when
 
-- [ ] AC37-AC40 refusal and recovery paths pass without worker-owned monitoring.
-- [ ] Published work remains distinguishable from fully verified work across restart.
-- [ ] Repairs retain the owner and require fresh exact-revision coverage and full gates.
-- [ ] No local-only permission changes or duplicate external side effects occur.
-- [ ] Full gates and cold review pass; live remote proof is reported separately if unauthorized.
+- [x] AC37-AC40 refusal and recovery paths pass without worker-owned monitoring.
+- [x] Published work remains distinguishable from fully verified work across restart.
+- [x] Repairs retain the owner and require fresh exact-revision coverage and full gates.
+- [x] No local-only permission changes or duplicate external side effects occur.
+- [x] Full gates and cold review pass; live remote proof is reported separately if unauthorized.

@@ -2873,7 +2873,16 @@ test.each(
     f.git("update-ref", `refs/remotes/origin/${branch}`, commit);
     f.git("branch", `--set-upstream-to=origin/${branch}`, branch);
     const engine = f.factory();
-    const storage = openPersistence(engine.directory, []);
+    const storage = openPersistence(
+      engine.directory,
+      ["held", "next", "alphabetical-first"].map((id) => ({
+        id,
+        brief: "Planned follow-up",
+        outcome: "Complete the follow-up",
+        intake: "planned",
+        after: id === "held" ? ["A", "missing"] : ["A"],
+      })),
+    );
     storage.commit(
       {
         enabled: false,
@@ -2951,6 +2960,7 @@ test.each(
     ) {
       expect(await record()).toMatchObject({
         enabled: false,
+        nextTicket: { id: "next", action: "admit" },
         runs: {
           A: {
             kind: "done",
@@ -2966,7 +2976,9 @@ test.each(
         actor: null,
         status: "accepted",
       });
-      await record();
+      expect(await record()).toMatchObject({
+        nextTicket: { id: "next", action: "admit" },
+      });
       expect(await readFile(path)).toEqual(after);
       expect(
         factoryEvents(engine.directory)?.filter(
