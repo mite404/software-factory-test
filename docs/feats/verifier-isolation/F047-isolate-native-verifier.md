@@ -57,11 +57,13 @@ Coordinator helpers for staging, integrity checks, and cleanup each have a 30-se
 A phase deadline returns unavailable without waiting for child close. The supervisor marker
 remains, and reconciliation does not reuse or remove the session until liveness is settled.
 Cleanup restores access without following symlinks. Retirement moves the session out of the
-active slot before removal. A restarted coordinator finds retired sessions, checks any saved
-cleanup supervisor, and resumes deletion only when it is safe. Cleanup preserves its own marker
-until the coordinator confirms the supervisor stopped. Failed removal records
-`verifier-cleanup-failed` with the path and makes the affected gate unavailable. Usage remains
-disabled.
+active slot before removal. Cleanup for the current gate still settles before that gate can pass.
+Recovery of older retired sessions does not wait before dispatching a due gate. It uses Linux
+`/usr/bin/flock` on each retired directory to give cleanup one coordinator owner at a time. After
+restart, the lock is released but the saved cleanup supervisor remains; recovery checks its
+liveness before starting another cleanup. Failed removal makes the affected gate unavailable.
+The coordinator records `verifier-cleanup-failed` once for each unchanged failure on a retired
+session. Usage remains disabled.
 
 ### Prototype evidence (2026-12-01)
 

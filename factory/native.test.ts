@@ -599,9 +599,15 @@ test("queue retains ordered step labels and rejects malformed labels", () => {
 
 // A cold `bun` child on a shared CI runner has taken longer than one second to reach its marker.
 async function waitForFile(path: string) {
-  for (let i = 0; i < 2000 && !(await Bun.file(path).exists()); i++)
+  await waitForCondition(() => Bun.file(path).exists());
+}
+
+async function waitForCondition(condition: () => boolean | Promise<boolean>) {
+  for (let i = 0; i < 2000; i++) {
+    if (await condition()) return;
     await Bun.sleep(5);
-  expect(await Bun.file(path).exists()).toBe(true);
+  }
+  expect(await condition()).toBe(true);
 }
 
 function waitingSetup(root: string) {
@@ -7188,7 +7194,11 @@ function stallVerifierPhase(mode: IsolatedGateMode, argv: string[]) {
   );
 }
 
-function stubVerifierProcesses(mode: IsolatedGateMode, session: string) {
+function stubVerifierProcesses(
+  mode: IsolatedGateMode,
+  session: string,
+  shortenDeadline = true,
+) {
   const realSpawn = childProcess.spawn;
   let stalled = false;
   let injected = false;
@@ -7225,7 +7235,7 @@ function stubVerifierProcesses(mode: IsolatedGateMode, session: string) {
   const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(
     new Proxy(realTimer, {
       apply(target, receiver, args) {
-        if (stalled && args[1] === 30_000) {
+        if (shortenDeadline && stalled && args[1] === 30_000) {
           stalled = false;
           args[1] = 300;
         }
@@ -7254,6 +7264,7 @@ async function assertVerifierCleanupRecovery(
   let retired: string | undefined;
   try {
     await fixture.factory(() => 300_000).tick("pause");
+    await waitForCondition(() => failures()?.length === 1);
     expect(failures()).toHaveLength(1);
     const entries = await readdir(directory);
     expect(entries).not.toContain("isolated-verifier");
@@ -7275,8 +7286,10 @@ async function assertVerifierCleanupRecovery(
       await waitForGateExit(pid);
     }
   }
-  await fixture.factory(() => 300_000).tick("pause");
-  expect(await readdir(directory)).not.toContain(retired);
+  await waitForCondition(async () => {
+    await fixture.factory(() => 300_000).tick("pause");
+    return !(await readdir(directory)).includes(retired!);
+  });
   expect(failures()).toHaveLength(1);
 }
 
@@ -7329,15 +7342,76 @@ test("isolated phase deadline settles before close and retains the active superv
   expect(await readdir(engine.directory)).not.toContain("isolated-verifier");
 });
 
-test("isolated verifier restart finds retirement before cleanup launch", async () => {
+test("isolated verifier restart drains retired cleanup without delaying a due gate", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return;
+  const { f, session, engine, revision, rootfs, due } =
+    await isolatedGateFixture("restart cleanup");
+  const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
+  const marker = join(retired, "supervisor");
+  await mkdir(join(retired, "checkout"), { recursive: true });
+  const restore = stubVerifierProcesses("restart cleanup", session, false);
+  const saved = process.env.FACTORY_VERIFIER_ROOTFS;
+  process.env.FACTORY_VERIFIER_ROOTFS = rootfs;
+  due();
+  const gate = engine.tick("reconcile");
+  let pid: number | undefined;
+  try {
+    await waitForFile(marker);
+    const owner = await readFile(marker, "utf8");
+    pid = Number(owner.split(" ")[0]);
+    const state = await Promise.race([gate, Bun.sleep(2_000).then(() => null)]);
+    expect(state?.runs.A?.fullGate?.status).toBe("passed");
+    expect(factoryEvidence(engine.directory, "A")).toContainEqual(
+      expect.objectContaining({
+        kind: "gate",
+        revision,
+        outcome: "gate-passed",
+      }),
+    );
+    await f.factory(() => 300_000).tick("pause");
+    expect(await readFile(marker, "utf8")).toBe(owner);
+    expect(process.kill(-pid, 0)).toBe(true);
+  } finally {
+    if (pid) process.kill(-pid, "SIGKILL");
+    await gate;
+    await waitForCondition(async () => {
+      await f.factory(() => 300_000).tick("pause");
+      return !(await readdir(engine.directory)).includes(
+        retired.split("/").at(-1)!,
+      );
+    });
+    restore();
+    if (saved === undefined) delete process.env.FACTORY_VERIFIER_ROOTFS;
+    else process.env.FACTORY_VERIFIER_ROOTFS = saved;
+  }
+});
+
+test("isolated verifier records an unchanged retired cleanup failure only once", async () => {
   if (process.platform !== "linux" || process.getuid?.() === 0) return;
   const { f, session, engine } = await isolatedGateFixture("restart cleanup");
   const retired = `${session}-retired-12345678-1234-4234-8234-123456789abc`;
-  await mkdir(join(retired, "checkout"), { recursive: true });
+  await mkdir(retired);
+  await writeFile(join(retired, "supervisor"), "not a process identity");
   await f.factory(() => 300_000).tick("pause");
-  expect(await readdir(engine.directory)).not.toContain(
-    retired.split("/").at(-1)!,
+  const failures = () =>
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "verifier-cleanup-failed",
+    );
+  await waitForCondition(() => failures()?.length === 1);
+  for (let i = 0; i < 3; i++) await f.factory(() => 300_000).tick("pause");
+  // Repair the fixture and let recovery settle before counting all recorded failures.
+  await writeFile(
+    join(retired, "supervisor"),
+    `${process.pid} different-boot:1`,
   );
+  await mkdir(join(retired, "checkout"));
+  await waitForCondition(async () => {
+    await f.factory(() => 300_000).tick("pause");
+    return !(await readdir(engine.directory)).includes(
+      retired.split("/").at(-1)!,
+    );
+  });
+  expect(failures()).toHaveLength(1);
 });
 
 function assertIsolatedGateProof(

@@ -1756,25 +1756,84 @@ async function retireVerifier(directory: string) {
   return retired;
 }
 
-async function cleanRetiredVerifier(retired: string) {
+type ReportVerifierCleanup = (detail: string, subjectPrefix?: string) => void;
+
+function retiredVerifierFailure(
+  retired: string,
+  error: unknown,
+  report: ReportVerifierCleanup,
+) {
+  const prefix = `Isolated verifier cleanup failed at ${retired}: `;
+  const detail = prefix + String(error);
+  report(detail, prefix);
+  return detail;
+}
+
+async function cleanRetiredVerifier(
+  retired: string,
+  report: ReportVerifierCleanup,
+) {
   try {
     if (!(await stopVerifier(retired))) return;
     await verifierPhase(retired, "cleanup", ["session"]);
     rmdirSync(retired);
   } catch (error) {
-    return `Isolated verifier cleanup failed at ${retired}: ${String(error)}`;
+    return retiredVerifierFailure(retired, error, report);
   }
 }
 
-async function finishVerifier(directory: string) {
+function lockRetiredVerifier(fd: number) {
+  return new Promise<number | null>((resolve, reject) => {
+    const lock = spawn("/usr/bin/flock", ["-n", "-E", "75", "3"], {
+      stdio: ["ignore", "ignore", "ignore", fd],
+      env: { PATH: "/usr/bin:/bin" },
+      timeout: 2_000,
+      killSignal: "SIGKILL",
+    });
+    lock.once("error", reject);
+    lock.once("close", resolve);
+  });
+}
+
+async function recoverRetiredVerifier(
+  retired: string,
+  report: ReportVerifierCleanup,
+) {
   try {
-    const retired = await retireVerifier(directory);
-    if (retired) return await cleanRetiredVerifier(retired);
-    if (existsSync(verifierDirectory(directory)))
-      return "Isolated verifier supervisor still live";
+    // Lock the retired directory inode, not a file that cleanup could unlink mid-run.
+    // flock shares this open description; coordinator exit releases it, not the child marker.
+    await using owner = await open(
+      retired,
+      constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    const status = await lockRetiredVerifier(owner.fd);
+    if (status === 75) return;
+    if (status !== 0)
+      throw new Error(`flock exited ${status ?? "without status"}`);
+    if (existsSync(retired)) await cleanRetiredVerifier(retired, report);
   } catch (error) {
-    return `Isolated verifier retirement failed: ${String(error)}`;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+      retiredVerifierFailure(retired, error, report);
   }
+}
+
+async function finishVerifier(
+  directory: string,
+  report: ReportVerifierCleanup,
+) {
+  let retired: string | undefined;
+  try {
+    retired = await retireVerifier(directory);
+  } catch (error) {
+    const detail = `Isolated verifier retirement failed: ${String(error)}`;
+    report(detail);
+    return detail;
+  }
+  if (retired) return cleanRetiredVerifier(retired, report);
+  if (!existsSync(verifierDirectory(directory))) return;
+  const detail = "Isolated verifier supervisor still live";
+  report(detail);
+  return detail;
 }
 
 function validVerifierPid(pid: number) {
@@ -1785,7 +1844,7 @@ async function settleVerifierCommand(
   session: string,
   revision: string,
   result: CommandResult,
-  cleanupFailed: (detail: string) => void,
+  cleanupFailed: ReportVerifierCleanup,
 ): Promise<CommandResult> {
   if (!(await stopVerifier(session, 10_000)))
     throw new Error("Isolated verifier process group is still live");
@@ -1819,7 +1878,7 @@ async function withVerifier<T extends CommandResult>(
   worktree: string,
   revision: string,
   run: (command: Verify) => Promise<T>,
-  cleanupFailed: (detail: string) => void,
+  cleanupFailed: ReportVerifierCleanup,
 ) {
   const rootfs = process.env.FACTORY_VERIFIER_ROOTFS;
   if (rootfs === undefined) return run(verify);
@@ -1909,8 +1968,7 @@ async function withVerifier<T extends CommandResult>(
       }
     });
   } finally {
-    if (!phaseExpired) cleanup = await finishVerifier(directory);
-    if (cleanup) cleanupFailed(cleanup);
+    if (!phaseExpired) cleanup = await finishVerifier(directory, cleanupFailed);
   }
   return cleanup
     ? {
@@ -2505,7 +2563,7 @@ async function candidateEvidence(
   config: Awaited<ReturnType<typeof configuration>>,
   gate: {
     started: (pid: number, timeoutMs: number) => void;
-    cleanupFailed: (detail: string) => void;
+    cleanupFailed: ReportVerifierCleanup;
     // Each completed run saves its evidence; the final one with its gate-returned transition.
     recorded: (records: Evidence[]) => void;
     returned: (outcome: GateOutcome, records: Evidence[]) => void;
@@ -3555,13 +3613,27 @@ export function createFactory(
     return result;
   }
 
-  function event(ticket: string, action: string, detail: string) {
-    recordExistingFactoryEvent(directory, {
-      at: new Date(now()).toISOString(),
-      ticket,
-      action,
-      detail,
-    });
+  function event(
+    ticket: string,
+    action: string,
+    detail: string,
+    subjectPrefix?: string,
+  ) {
+    recordExistingFactoryEvent(
+      directory,
+      {
+        at: new Date(now()).toISOString(),
+        ticket,
+        action,
+        detail,
+      },
+      subjectPrefix,
+    );
+  }
+
+  function verifierCleanupFailed(ticket: string): ReportVerifierCleanup {
+    return (detail, prefix) =>
+      event(ticket, "verifier-cleanup-failed", detail, prefix);
   }
 
   async function prompt(
@@ -4238,10 +4310,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             item.isDirectory() &&
             /^isolated-verifier-retired-[\da-f-]{36}$/.test(item.name),
         )) {
-          const failure = await cleanRetiredVerifier(
+          void recoverRetiredVerifier(
             join(directory, entry.name),
-          );
-          if (failure) event("factory", "verifier-cleanup-failed", failure);
+            verifierCleanupFailed("factory"),
+          ).catch((error: unknown) => {
+            process.stderr.write(
+              `Cannot record retired verifier cleanup: ${String(error)}\n`,
+            );
+          });
         }
       }
       function retireInterruptedFullGates() {
@@ -4805,9 +4881,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               };
               commit(task.id, "gate-started", String(run.attempt));
             },
-            cleanupFailed(detail) {
-              event(task.id, "verifier-cleanup-failed", detail);
-            },
+            cleanupFailed: verifierCleanupFailed(task.id),
             recorded(records) {
               persistence!.record(task.id, records);
             },
@@ -5660,7 +5734,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
                 },
                 run.log,
               ),
-            (detail) => event(task.id, "verifier-cleanup-failed", detail),
+            verifierCleanupFailed(task.id),
           );
           delete run.pid;
           commit(task.id, "setup-finished", run.log);
@@ -6338,7 +6412,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               (await verifyGate(worktree, pin, log, started, execute))
             );
           },
-          (detail) => event(ticket, "verifier-cleanup-failed", detail),
+          verifierCleanupFailed(ticket),
         );
         const intact = unchanged(worktree, gate.revision);
         removeFullWorktree(attempt.id);
