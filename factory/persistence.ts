@@ -3251,6 +3251,49 @@ function ticketEvidence(db: Database, directory: string, ticket: string) {
     .map((row) => ({ ...row, intact: intact(directory, row.sha256) }));
 }
 
+/** Read report inputs from one SQLite snapshot, without opening any evidence artifact. @throws On invalid storage. */
+export function effectivenessRecords(
+  directory: string,
+  actions: readonly string[],
+) {
+  if (!existsSync(join(directory, "state.sqlite"))) return null;
+  const db = database(directory, true);
+  try {
+    return db.transaction(() => ({
+      state: readState(db),
+      tickets: db
+        .query<{ id: string; data: string }, []>("SELECT id, data FROM tickets")
+        .all()
+        .map(({ id, data }) => {
+          const { size, intake } = record(JSON.parse(data));
+          return {
+            id,
+            size:
+              size === "small" || size === "medium" || size === "large"
+                ? size
+                : null,
+            intake,
+          };
+        }),
+      events: db
+        .query<Event & { id: number }, string[]>(
+          `SELECT id, at, ticket, action, detail FROM events
+         WHERE action IN (${actions.map(() => "?").join(",")}) ORDER BY id`,
+        )
+        .all(...actions),
+      evidence: hasTable(db, "evidence")
+        ? db
+            .query<Omit<EvidenceRecord, "tool" | "bytes">, []>(
+              "SELECT ticket, attempt, kind, revision, definition, outcome, sha256, at FROM evidence ORDER BY rowid",
+            )
+            .all()
+        : [],
+    }))();
+  } finally {
+    db.close();
+  }
+}
+
 /** Read a known ticket's evidence records, verifying each preserved digest, without creating or changing storage. Returns null without durable storage and undefined for an unknown ticket. @throws On invalid storage. */
 export function factoryEvidence(directory: string, ticket: string) {
   if (!existsSync(join(directory, "state.sqlite"))) return null;

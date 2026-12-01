@@ -29,6 +29,7 @@ import {
 } from "./persistence";
 import { pipelineSteps } from "./pipeline";
 import { ciStatus, type Publication } from "./remote-monitoring";
+import { effectivenessReport } from "./effectiveness";
 
 export type DashboardEvent = {
   id: number;
@@ -974,6 +975,40 @@ async function definitionResponse(
   }
 }
 
+function effectivenessResponse(
+  directory: string,
+  project: string,
+  url: URL,
+  headers: Record<string, string>,
+) {
+  const keys = [...url.searchParams.keys()];
+  const days = url.searchParams.get("repairWindowDays") ?? "30";
+  if (
+    keys.length > 1 ||
+    keys.some((key) => key !== "repairWindowDays") ||
+    !/^[1-9]\d{0,2}$/.test(days) ||
+    Number(days) > 365
+  )
+    return Response.json(
+      { error: "Invalid effectiveness query" },
+      { status: 400, headers },
+    );
+  try {
+    return Response.json(
+      effectivenessReport(directory, project, Date.now(), Number(days)),
+      { headers },
+    );
+  } catch (error) {
+    return Response.json(
+      {
+        durable: durableFailure(error),
+        error: "Durable effectiveness evidence unavailable.",
+      },
+      { status: 503, headers },
+    );
+  }
+}
+
 /** Serve curated status and authenticated automation intents, never raw factory files.
  * @param controlOrigin Exact public origin for POSTs behind a portal. Proxy headers are not identity.
  * @throws If Git or HTML is unavailable.
@@ -1065,6 +1100,8 @@ export function startDashboard({
     if (path === "/api/events") return eventsResponse(directory, url, headers);
     if (path === "/api/evidence")
       return evidenceResponse(directory, url, headers);
+    if (path === "/api/effectiveness")
+      return effectivenessResponse(directory, basename(root), url, headers);
     if (path === "/" || path === "/index.html")
       return new Response(html, {
         headers: { ...headers, "content-type": "text/html; charset=utf-8" },

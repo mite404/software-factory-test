@@ -4459,10 +4459,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             },
             returned(outcome, records) {
               delete run.gate;
+              const revision = records.at(-1)?.revision;
               commit(
                 task.id,
                 "gate-returned",
-                JSON.stringify({ attempt: run.attempt, gateOutcome: outcome }),
+                JSON.stringify({
+                  attempt: run.attempt,
+                  gateOutcome: outcome,
+                  revision,
+                }),
                 undefined,
                 undefined,
                 records,

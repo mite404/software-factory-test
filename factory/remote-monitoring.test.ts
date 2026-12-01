@@ -16,6 +16,7 @@ test("only a current maintainer change request becomes a repair finding", async 
   const other = "a".repeat(40);
   let head = revision;
   let merged = false;
+  let closed = false;
   const change = {
     id: 81,
     state: "CHANGES_REQUESTED",
@@ -31,7 +32,11 @@ test("only a current maintainer change request becomes a repair finding", async 
     Response.json(
       url.pathname.endsWith("/reviews")
         ? reviews
-        : { head: { sha: head }, state: merged ? "closed" : "open", merged },
+        : {
+            head: { sha: head },
+            state: merged || closed ? "closed" : "open",
+            merged,
+          },
     ),
   );
   expect(await read(116)).toEqual({ revision, finding: null });
@@ -43,6 +48,12 @@ test("only a current maintainer change request becomes a repair finding", async 
   expect((await read(116)).finding).toBeNull();
   head = other;
   expect(await read(116)).toEqual({ revision: other, finding: "81" });
+  closed = true;
+  expect(await read(116)).toEqual({
+    revision: other,
+    finding: null,
+    prState: "closed-unmerged",
+  });
   merged = true;
   await rejects(read(116), /open PR head/);
   expect(await read(116, true)).toEqual({ revision: other, finding: "81" });
@@ -221,7 +232,10 @@ test("public Actions evidence verifies only the current exact-commit attempt", a
   jobs = [];
   expect((await ci(revision)).checks).toEqual([]);
   jobs = [{ ...job, conclusion: "cancelled" }];
-  expect((await ci(revision)).checks[0]?.status).toBe("failed");
+  expect((await ci(revision)).checks[0]).toMatchObject({
+    status: "failed",
+    disposition: "cancelled",
+  });
   latest = { ...run, run_attempt: 3 };
   await rejects(ci(revision), /attempt changed/);
 });

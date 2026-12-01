@@ -2130,6 +2130,40 @@ shape was also observed in a connected read. Unit tests simulate effects; they d
 live installed policy or successful platform archiving. Authenticated capped resume, normal
 review/rejection gates and native incident recovery remain unchanged.
 
+## Delivery effectiveness API
+
+`GET /api/effectiveness` reads one SQLite snapshot. It never refreshes GitHub, starts a check,
+calls a model, or reads private artifact contents. `repairWindowDays` accepts 1 to 365 and defaults
+to 30. `asOf` is the report clock, not the age of the underlying evidence. `latestEventAt` and the
+source event IDs show how recent the recorded evidence is; an unchanged observer does not write a
+new freshness event.
+
+- One delivery per ticket, including repairs. Cohorts split by task size and pinned definition;
+  missing dimensions stay unknown. They are not comparable rankings.
+- First-pass CI uses the attempt-1 candidate SHA and attempt-1 remote jobs. A recorded initial
+  failure remains a failure after reruns and repairs. Only complete initial passing sets count as
+  successes. The rate uses observed passes, failures, cancellations, and skips, while coverage
+  uses all eligible deliveries, including missing and inconclusive checks. A rebased SHA does not
+  vouch for an earlier SHA. Cancelled and skipped count only in the denominator. Legacy generic
+  failures cannot distinguish their original provider conclusion. `no-ci` requires an explicitly
+  empty recorded policy; no monitoring record means unavailable.
+- Local acceptance, first landing, remote publication, PR status and merge, and the scheduled full
+  gate remain separate. A locally accepted ticket with no PR record gets no synthetic PR.
+- Flow durations use recorded start and end events, in milliseconds. Each measure includes its
+  count, eligible population, median and nearest-rank p90. Missing boundaries do not count as
+  zero. Integration uses pre-landing clearance for the landed SHA and worker attempt, not the
+  first attempt's clearance. Unfinished and open-blocked age are separate from completed
+  intervals. None of these clocks measure active coding time.
+- A mature repair window is not evidence of a defect-free landing. Native holds can identify
+  suspected repairs. A scheduled gate failure followed by a verified same-worker landing can
+  confirm native remediation, not a product defect. The store does not systematically record
+  linked regressions, reverts or independent repair tickets, so incident coverage is unavailable.
+  Explicit human repair confirmations are counted separately; they do not capture unrecorded
+  interventions, routine approvals, steering, or automatic notifications.
+
+Check attempt references and evidence digests let a reviewer trace results to recorded decisions.
+The report does not expose diagnostic text, filesystem paths, or coordinator identity.
+
 ## Checks
 
 ```sh

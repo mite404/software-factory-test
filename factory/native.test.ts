@@ -42,6 +42,7 @@ import {
 import { startDashboard } from "./dashboard";
 import { deliverAlerts } from "./watchdog";
 import { audit } from "./audit";
+import { publicActionsCI } from "./remote-monitoring";
 import { parseWorkerReport, workerReportExamples } from "./worker-report";
 import {
   factoryDefinition,
@@ -748,16 +749,36 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     required: ["test", "lint"],
     checks: [
       { name: "test", attempt, id: `test-${attempt}`, status },
-      { name: "lint", attempt: 1, id: "lint-1", status: "passed" as const },
+      { name: "lint", attempt: 1, id: "2", status: "passed" as const },
     ],
   });
   let registrationCalls = 0;
   const subscriptions = new Map<string, string>();
   const adapter: NonNullable<NativeHost["remoteMonitoring"]> = {
     repository: "fixture/disposable",
-    async ci() {
-      return rollup(1, "pending");
-    },
+    ci: publicActionsCI(
+      "fixture/disposable",
+      { workflow: "ci.yml", required: ["test", "lint"] },
+      async ({ pathname }) => {
+        const run = { id: 12, run_attempt: 1, head_sha: revision };
+        if (pathname.endsWith("/workflows/ci.yml/runs"))
+          return Response.json({ total_count: 1, workflow_runs: [run] });
+        if (pathname.endsWith("/runs/12")) return Response.json(run);
+        if (!pathname.endsWith("/runs/12/attempts/1/jobs"))
+          return new Response(null, { status: 404 });
+        const jobs = ["test", "lint"].map((name, i) => ({
+          name,
+          id: i + 1,
+          run_id: run.id,
+          run_attempt: 1,
+          head_sha: revision,
+          check_run_url: `https://api.github.com/repos/fixture/disposable/check-runs/${i + 1}`,
+          status: name === "lint" ? "completed" : "in_progress",
+          conclusion: name === "lint" ? "success" : null,
+        }));
+        return Response.json({ total_count: jobs.length, jobs });
+      },
+    ),
     async subscription(target) {
       return subscriptions.get(target.coordinator) ?? null;
     },
@@ -823,7 +844,16 @@ test("a confirmed push survives an ambiguous monitoring registration and restart
     await dashboard.stop();
   }
   await f.factory().tick("reconcile", owner);
+  const events = factoryEvents(engine.directory)?.filter(
+    ({ action }) => action === "publication-monitoring",
+  );
+  expect(events?.length).toBeGreaterThan(0);
   await f.factory().tick("reconcile", owner);
+  expect(
+    factoryEvents(engine.directory)?.filter(
+      ({ action }) => action === "publication-monitoring",
+    ),
+  ).toEqual(events);
   expect(factoryStatus(engine.directory).publications?.A?.ci.coverage).toEqual({
     status: "watching",
     subscription: "T-owner-subscription",
@@ -1100,6 +1130,35 @@ test.each(["explicit creation", "pre-push intent", "setup retry"])(
   },
 );
 
+async function expectRecoveredPreparedPR(
+  scenario: string,
+  root: string,
+  repository: string,
+  revision: string,
+) {
+  if (scenario !== "prepared") return;
+  const dashboard = startDashboard({ root, port: 0 });
+  try {
+    const response = await fetch(
+      `http://localhost:${dashboard.port}/api/effectiveness`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      cohorts: [{ firstPassCI: { numerator: 0, denominator: 1 } }],
+      deliveries: [
+        {
+          ticket: "A",
+          initialCI: "failed",
+          currentCI: "passed",
+          pullRequests: [{ repository, pr: 7, state: "merged", revision }],
+        },
+      ],
+    });
+  } finally {
+    await dashboard.stop();
+  }
+}
+
 test.each(["prepared", "no watch", "ended watch"])(
   "a merged PR retains exact-head proof after ownership transfers (%s)",
   async (scenario) => {
@@ -1165,6 +1224,11 @@ test.each(["prepared", "no watch", "ended watch"])(
       "fixture",
       "Watch ended when GitHub merged the PR",
     );
+    storage.event(
+      "A",
+      "report-received",
+      JSON.stringify({ revision, attempt: 1, reportKind: "candidate" }),
+    );
     storage.close();
     f.git(
       "remote",
@@ -1210,7 +1274,10 @@ test.each(["prepared", "no watch", "ended watch"])(
       return readPullRequest(f.root, pr, () => JSON.stringify(pages));
     };
     let status: "failed" | "passed" = "failed";
-    let ciAttempt = 2;
+    const firstCheckAttempt = { prepared: 1, "no watch": 2, "ended watch": 2 }[
+      scenario
+    ];
+    let ciAttempt = firstCheckAttempt;
     let rerun = scenario === "ended watch";
     f.host.remoteMonitoring = {
       repository,
@@ -1260,13 +1327,22 @@ test.each(["prepared", "no watch", "ended watch"])(
     await rejects(engine.recordMerge(input, "T-new"), refusal[scenario]);
     badRollup = false;
     redRollup = false;
+    async function verifyPreparedFailure() {
+      if (scenario !== "prepared") return;
+      await rejects(f.factory().recordMerge(input, "T-new"), /green checks/);
+      expect(factoryStatus(engine.directory).publications?.A).toMatchObject({
+        pending: "pr",
+        ci: { available: false, checks: [{ attempt: 1, status: "failed" }] },
+      });
+    }
+    await verifyPreparedFailure();
     status = "passed";
     ciAttempt = 1;
     await rejects(f.factory().recordMerge(input, "T-new"), /green checks/);
     expect(
       factoryStatus(engine.directory).publications?.A?.ci.checks?.[0],
-    ).toMatchObject({ attempt: 2, status: "failed" });
-    ciAttempt = 3;
+    ).toMatchObject({ attempt: firstCheckAttempt, status: "failed" });
+    ciAttempt = firstCheckAttempt + 1;
     if (rerun) {
       await rejects(engine.recordMerge(input, "T-new"), /green checks/);
       expect(
@@ -1279,6 +1355,7 @@ test.each(["prepared", "no watch", "ended watch"])(
     expect(recorded.runs.A).toMatchObject({
       merge: { pr: 7, commit, evidence: { monitoredRepository: repository } },
     });
+    await expectRecoveredPreparedPR(scenario, f.root, repository, revision);
     const moved = await engine.handoff(
       { owner: "T-new", decision: "Take over recorded merge" },
       "T-next",
