@@ -6,6 +6,7 @@ import type {
   PluginConfirmOptions,
   PluginToolContext,
 } from "@ampcode/plugin";
+import { rejects } from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import {
@@ -40,6 +41,66 @@ import pr103 from "./fixtures/pr103-live.json";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+
+test("usage collection stays unavailable without verifier isolation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-plugin-usage-"));
+  let dispose = () => {};
+  let execute!: (
+    input: Record<string, unknown>,
+    ctx: PluginToolContext,
+  ) => Promise<string>;
+  const request = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Unexpected usage request"),
+  );
+  try {
+    git(root, "init", "-q");
+    const directory = join(root, ".git/factory");
+    const storage = openPersistence(directory, []);
+    const state: State = {
+      enabled: false,
+      owner: "T-owner",
+      runs: { A: { kind: "blocked", thread: "T-child", reason: "fixture" } },
+      foreman: {
+        notes: [],
+        handoffs: [],
+        children: { "T-child": { ticket: "A", role: "worker" } },
+      },
+    };
+    storage.commit(state, "factory", "started", "T-owner");
+    storage.commit(state, "A", "created", "T-child");
+    storage.close();
+    registerFactory(
+      {
+        logger: { log() {} },
+        registerTool(tool: { execute: typeof execute }) {
+          execute = tool.execute;
+        },
+        on() {},
+        onDispose(handler: () => void) {
+          dispose = handler;
+        },
+      } as unknown as PluginAPI,
+      root,
+      openStore,
+    );
+    const owner = { thread: { id: "T-owner" } } as unknown as PluginToolContext;
+    const stateBefore = await readFile(join(directory, "state.sqlite"));
+    await rejects(
+      execute({ action: "collect-usage", thread: "T-child" }, owner),
+      /usage collection unavailable/i,
+    );
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(join(directory, "usage.sqlite"))).toBe(false);
+    expect(await readFile(join(directory, "state.sqlite"))).toEqual(
+      stateBefore,
+    );
+    await rejects(execute({ action: "usage-report" }, owner), /Unknown action/);
+  } finally {
+    request.mockRestore();
+    dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("native discovery controls settle an exhausted pass without creating a child", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-plugin-discovery-"));

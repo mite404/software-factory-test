@@ -136,6 +136,11 @@ function controlReply(state: State, caller: string) {
   );
 }
 
+// Live `amp plugins show-docs` contract; the pinned declarations predate attribution.
+type AttributedConfirmation = PluginConfirmOptions & {
+  onAnswered(answer: { responder: { userID: string } | undefined }): void;
+};
+
 async function confirmRepair(
   root: string,
   incident: StopIncident,
@@ -153,10 +158,7 @@ async function confirmRepair(
   };
   ctx.signal?.throwIfAborted();
   let userID: string | undefined;
-  // Live `amp plugins show-docs` contract; the pinned declarations predate attribution.
-  const options: PluginConfirmOptions & {
-    onAnswered(answer: { responder: { userID: string } | undefined }): void;
-  } = {
+  const options: AttributedConfirmation = {
     title: `Resume capped factory ticket ${binding.ticket}?`,
     message: `Owner: ${binding.owner}\nTicket: ${binding.ticket}\nRejected attempt: ${binding.attempt}\nIncident: ${binding.incident}\nCandidate base: ${binding.base}\nIntegration base: ${binding.integrationBase}\nThis queues one more attempt in the original worker. It does not accept code or start a paused factory.`,
     requireHuman: true,
@@ -947,6 +949,14 @@ export default function registerFactory(
     [
       "list-lessons",
       (input, ctx) => factory.listLessons(input.ticket, ctx.thread.id),
+    ],
+    [
+      "collect-usage",
+      () => {
+        throw new Error(
+          "Amp usage collection unavailable: verifier isolation is required",
+        );
+      },
     ],
     [
       "discover",

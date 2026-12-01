@@ -38,6 +38,12 @@ import {
 import { greenMergeCheck, validMergeCheck } from "./github";
 import type { Actor, pipelineSteps } from "./pipeline";
 import type { Check } from "./config";
+import {
+  summarizeUsage,
+  usageMembershipActions,
+  type UsageObservation,
+  type usagePeriod,
+} from "./usage";
 
 const modelFamilies = new Map<string, string>([
   ["alibaba", "alibaba"],
@@ -3251,6 +3257,33 @@ export function factoryRecords(directory: string) {
   } finally {
     db.close();
   }
+}
+
+function usageProject(directory: string) {
+  const db = database(directory, true);
+  try {
+    return db.transaction(() => ({
+      state: readState(db),
+      events: db
+        .query<Event, string[]>(
+          `SELECT at, ticket, action, detail FROM events
+        WHERE action IN (${usageMembershipActions.map(() => "?").join(",")}) ORDER BY id`,
+        )
+        .all(...usageMembershipActions),
+    }))();
+  } finally {
+    db.close();
+  }
+}
+
+/** Calculate a report from supplied observations and a read-only membership snapshot. @throws On invalid coordinator storage. */
+export function readUsageReport(
+  directory: string,
+  period: ReturnType<typeof usagePeriod>,
+  observations: UsageObservation[],
+) {
+  const { state, events } = usageProject(directory);
+  return summarizeUsage(state, events, observations, period);
 }
 
 function ticketEvidence(db: Database, directory: string, ticket: string) {

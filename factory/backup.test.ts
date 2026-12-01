@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { PluginAPI, PluginToolContext } from "@ampcode/plugin";
 import { Database } from "bun:sqlite";
+import { rejects } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -20,6 +21,22 @@ import { factoryStatus, openPersistence, type State } from "./persistence";
 
 const hash = (bytes: string | Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
+
+function expectNoUsageInBackup(
+  gitExecutable: string,
+  remote: string,
+  canary: string,
+) {
+  for (const file of ["state.sqlite", "manifest.json", "evidence.json"])
+    expect(
+      execFileSync(gitExecutable, [
+        "-C",
+        remote,
+        "show",
+        `main:projects/alpha/${file}`,
+      ]).includes(canary),
+    ).toBe(false);
+}
 
 async function waitForBackupLock(directory: string) {
   const lock = join(directory, "backup/lock");
@@ -275,6 +292,16 @@ process.exit(code);
       "consistent",
     );
     storage.close();
+    const usageCanary = "fixture-private-usage-canary";
+    await writeFile(join(directory, "usage.sqlite"), usageCanary);
+    using contaminated = new Database(join(directory, "state.sqlite"));
+    contaminated.run("CREATE TABLE usage_observations (data TEXT)");
+    contaminated.run("INSERT INTO usage_observations VALUES (?)", [
+      usageCanary,
+    ]);
+    await rejects(backup(project), /local usage observations/);
+    expect(await readFile(pushes, "utf8")).toBe("");
+    contaminated.run("DROP TABLE usage_observations");
     const first = await backup(project);
     expect(first.status).toBe("confirmed");
     const revision = git(remote, "rev-parse", "main");
@@ -309,6 +336,7 @@ process.exit(code);
       "projects/alpha/manifest.json",
       "projects/alpha/state.sqlite",
     ]);
+    expectNoUsageInBackup(gitExecutable, remote, usageCanary);
     expect(
       JSON.parse(git(remote, "show", "main:projects/alpha/manifest.json")),
     ).toMatchObject({

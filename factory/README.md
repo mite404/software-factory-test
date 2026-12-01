@@ -2164,6 +2164,58 @@ new freshness event.
 Check attempt references and evidence digests let a reviewer trace results to recorded decisions.
 The report does not expose diagnostic text, filesystem paths, or coordinator identity.
 
+## Amp usage observations
+
+`collect-usage` always refuses. Local verification executes candidate code under the coordinator
+OS identity, and verification output can become backed-up evidence. File modes, environment
+filtering, and operator approval do not isolate a credential or records from that process.
+Do not provision an Amp usage credential or place raw usage data in the coordinator runtime.
+There is no raw-usage database, collector, or report command in this runtime. If a previous
+candidate was installed, remove its credential from the runtime and move any retained samples to
+isolated storage before running candidate checks. Coordinator backups still refuse a legacy
+`usage_observations` table in `state.sqlite`; this is not a verifier isolation guarantee.
+
+Enabling collection requires a supported execution boundary that keeps both the credential and
+raw records inaccessible to candidate verification, with synthetic access-denial evidence.
+The report calculation currently runs on supplied fixtures only.
+
+The [Amp External API](https://ampcode.com/api/external) endpoint is
+`GET /api/v2/threads/{threadID}/usage`. Its lifetime `usage` is Amp-reported USD, not an invoice.
+It includes orb, tool, and model costs but excludes child threads. The calculation shows the
+supplied breakdowns separately and never adds them to the total. Amp documents 90-day retention,
+or 180 days in Enterprise workspaces, measured from thread creation. A 404 can mean a missing
+thread or unavailable usage, including expiry; it does not prove either. The calculation uses
+the first supplied observation for each thread and UTC instant, including unavailable results.
+
+Each thread's reporting window intersects the requested period with its recorded membership.
+Native creation, Foreman start or handoff, and observer registration or removal establish
+membership boundaries. Transitions replay in durable event order; a clock reversal invalidates
+the affected membership window rather than leaving it open. A reversed handoff cannot date
+either side of the transfer. Subsequent handoffs inherit that timestamp's lower bound until
+the clock catches up. Worker and reviewer association persists after completion. A thread that
+joined later cannot lower historical coverage.
+Undated, unrecognized, or reversed windows are reported as unknown and excluded from totals and
+the coverage denominator. The report counts each thread once and sums deltas only within its
+individual membership windows. Exact observations at both
+ends of a window give complete coverage; a single sample, a decreasing counter, or no sample
+yields no delta. Provider breakdowns are lifetime observations, not extra spending. Reports do not
+collect usage or change storage.
+
+The calculation includes blocked work and known retry threads even without a delivery. Ticket
+state is the state at report time. Lifetime usage cannot split same-thread work among attempts.
+Observation timestamps are normalized to UTC before sorting and deduplication. Extra fractional
+trailing zeros are accepted, but invalid and sub-millisecond instants are ignored. Deltas may
+use both period endpoints, but delivery selection excludes the start and
+includes the end so adjacent periods cannot count the same acceptance twice.
+For deliveries selected in the requested period, it also shows each ticket's
+attributable period spending, including retries, with coverage. It is not lifetime delivery cost.
+Shared Foreman and observer overhead stays unallocated. The experimental BYOK estimate is never
+added to Amp usage.
+Zero at a sample can mean Amp did not expose a provider estimate, so such intervals do not supply a
+BYOK delta. Subscription connections, unsupported providers and older eligible requests may lack
+estimates; even a positive estimate is not a complete provider bill. Usage reports stay out of the
+public effectiveness API. Tests use fixtures; live access has not been verified.
+
 ## Checks
 
 ```sh
