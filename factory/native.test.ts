@@ -738,10 +738,18 @@ function quality(
   };
 }
 
-test.each(["fast-forward", "restart"])(
+test.each([
+  "fast-forward",
+  "restart",
+  "ignored-file",
+  "discarded-change",
+  "shadowed-upstream",
+  "late-publication",
+])(
   "watchdog records a verified main merge and dispatches once (%s)",
   async (mode) => {
     const f = await preparationFixture(() => "");
+    const late = mode === "late-publication";
     const remote = join(f.root, ".git", "disposable.git");
     f.git("init", "--bare", "-q", remote);
     f.git("branch", "-M", "main");
@@ -750,22 +758,45 @@ test.each(["fast-forward", "restart"])(
       join(f.root, "tickets.json"),
       JSON.stringify([
         { id: "A", brief: "First", after: [] },
-        { id: "B", brief: "Next", after: ["A"] },
+        ...(!late ? [{ id: "B", brief: "Next", after: ["A"] }] : []),
       ]),
     );
     f.git("commit", "-qam", "queue");
     const base = f.git("rev-parse", "HEAD");
     f.git("push", "-u", "origin", "main");
     f.git("checkout", "-qb", "release");
+    if (mode === "ignored-file") {
+      await Bun.write(join(f.root, ".gitignore"), "local.txt\n");
+      f.git("add", ".gitignore");
+    }
     await Bun.write(join(f.root, "result.txt"), "published\n");
     f.git("add", "result.txt");
     f.git("commit", "-qm", "candidate");
     const revision = f.git("rev-parse", "HEAD");
+    if (late) f.git("push", "origin", "release");
     f.git("checkout", "-q", "main");
-    f.git("merge", "--no-ff", "-qm", "merge PR", "release");
+    if (mode === "ignored-file") {
+      await Bun.write(join(f.root, "local.txt"), "upstream\n");
+      f.git("add", "-f", "local.txt");
+      f.git("commit", "-qm", "track local path");
+    }
+    f.git(
+      "merge",
+      "--no-ff",
+      "-qm",
+      "merge PR",
+      ...(mode === "discarded-change" ? ["-s", "ours"] : []),
+      "release",
+    );
     const commit = f.git("rev-parse", "HEAD");
+    if (mode === "shadowed-upstream") {
+      f.git("revert", "-m", "1", "--no-edit", commit);
+      f.git("tag", "origin/main", commit);
+    }
     f.git("push", "origin", "main");
     f.git("reset", "--hard", revision);
+    if (mode === "ignored-file")
+      await Bun.write(join(f.root, "local.txt"), "private\n");
     const owner = "T-owner";
     const repository = "fixture/disposable";
     const engine = f.factory();
@@ -784,18 +815,24 @@ test.each(["fast-forward", "restart"])(
             insight: "First verified",
           },
         },
-        publications: {
-          A: {
-            repository,
-            branch: "release",
-            revision,
-            attempt: 1,
-            worker: "T-first",
-            coordinator: owner,
-            ci: { available: false, coverage: { status: "absent" } },
-            review: { pr: 7, available: false, coverage: { status: "absent" } },
+        ...(!late && {
+          publications: {
+            A: {
+              repository,
+              branch: "release",
+              revision,
+              attempt: 1,
+              worker: "T-first",
+              coordinator: owner,
+              ci: { available: false, coverage: { status: "absent" } },
+              review: {
+                pr: 7,
+                available: false,
+                coverage: { status: "absent" },
+              },
+            },
           },
-        },
+        }),
       },
       "A",
       "fixture",
@@ -838,6 +875,16 @@ test.each(["fast-forward", "restart"])(
       return "T-second";
     };
     f.host.send = async () => {};
+    if (late) {
+      const { tools, schedules } = watchdogFixture();
+      await engine.tick("reconcile", owner, undefined, undefined, tools);
+      expect(schedules.size).toBe(0);
+      const request = { ticket: "A", branch: "release", revision, pr: 7 };
+      await engine.recordPublication(request, owner, tools);
+      await engine.recordPublication(request, owner, tools);
+      expect(schedules.size).toBe(1);
+      return;
+    }
     expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
     merged = true;
     green = false;
@@ -845,6 +892,21 @@ test.each(["fast-forward", "restart"])(
     expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
     expect(f.git("rev-parse", "HEAD")).toBe(revision);
     green = true;
+    if (
+      ["discarded-change", "ignored-file", "shadowed-upstream"].includes(mode)
+    ) {
+      await engine.tick("reconcile");
+      expect(f.git("rev-parse", "HEAD")).toBe(revision);
+      expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty(
+        "merge",
+      );
+      expect(creates).toBe(0);
+      if (mode === "ignored-file")
+        expect(await Bun.file(join(f.root, "local.txt")).text()).toBe(
+          "private\n",
+        );
+      return;
+    }
     if (mode === "restart") {
       // An already-integrated merge can be recorded while a local edit holds dispatch.
       f.git("merge", "--ff-only", "origin/main");
@@ -864,6 +926,14 @@ test.each(["fast-forward", "restart"])(
       merge: { pr: 7, commit },
     });
     const restarted = f.factory();
+    if (mode === "restart") {
+      f.git("reset", "--hard", base);
+      expect((await restarted.tick("reconcile")).runs.B).toBeUndefined();
+      f.git("merge", "--ff-only", commit);
+      f.git("revert", "-m", "1", "--no-edit", commit);
+      expect((await restarted.tick("reconcile")).runs.B).toBeUndefined();
+      f.git("reset", "--hard", commit);
+    }
     await restarted.tick("reconcile");
     await restarted.tick("reconcile");
     expect(factoryStatus(engine.directory).runs.B).toMatchObject({

@@ -1531,12 +1531,14 @@ watchdog schedules. Backfill older accepted tickets once from their pull request
 
 For an enabled factory tracking `origin/main`, native reconciliation checks confirmed monitored
 PRs using the saved PR number and exact revision. A PR must target `main`. GitHub evidence and
-the same Git and terminal CI/review checks as `record-merge` must pass. A clean checkout can
-fast-forward to the verified merge; a dirty or diverged checkout is never reset. After a
-fast-forward the next reconcile reloads the checkout's inputs before dispatch. Until the merge
-is recorded, dependents of that monitored PR wait. This does not admit planned tickets.
-The existing PR subscription can wake the Foreman sooner; the watchdog also checks without an
-event. Exceptional landings and explicit rename proofs still require owner recording.
+the same Git and terminal CI/review checks as `record-merge` must pass. Automatic recording
+also checks that the accepted paths match in the merge tree, fetched `origin/main`, and the
+checkout that will be used. A fast-forward refuses dirty or diverged checkouts and will not
+overwrite ignored files. The next reconcile reloads the checkout's inputs after a fast-forward.
+Dependents wait until the merge is recorded and is an ancestor of their pinned dispatch base.
+This does not admit planned tickets. Confirming a PR from a connected owner rearms the watchdog
+if needed. The existing PR subscription can wake the Foreman sooner, but the watchdog does not
+depend on event delivery. Exceptional landings and explicit rename proofs require owner recording.
 
 Both recording actions return `nextTicket` from the saved SQLite queue in its stored order, even
 on a repeat. It names the first ticket without a run whose prerequisites have durable proof, or

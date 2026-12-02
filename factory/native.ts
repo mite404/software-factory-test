@@ -1007,6 +1007,13 @@ function git(root: string, ...args: string[]) {
   }).trim();
 }
 
+function containsCommit(root: string, commit: string, base: string) {
+  return (
+    spawnSync("git", ["-C", root, "merge-base", "--is-ancestor", commit, base])
+      .status === 0
+  );
+}
+
 async function worktreeFingerprint(worktree: string) {
   try {
     if (git(worktree, "rev-parse", "--show-toplevel") !== worktree) return;
@@ -2032,12 +2039,17 @@ function prerequisitesVerified(
     publication: Publication,
     run: Run | undefined,
   ) => boolean = () => false,
+  mergeInBase: (
+    run: LandedRun,
+    merge: NonNullable<LandedRun["merge"]>,
+  ) => boolean = () => true,
 ) {
   return task.after.every((id) => {
     const run = state.runs[id];
     const publication = publicationForTicket(state, id);
     return (
       fullyVerified(run, publication) &&
+      (run?.kind !== "done" || !run.merge || mergeInBase(run, run.merge)) &&
       (!publication ||
         (run?.kind === "done" && !!run.merge) ||
         freshlyVerified(publication, run))
@@ -3840,7 +3852,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           );
         const task = queue.find((task) => task.id === creation.ticket);
         if (!task) throw new Error("Unknown native ticket");
-        if (creation.role === "worker" && !dispatchEligible(task))
+        if (
+          creation.role === "worker" &&
+          !dispatchEligible(task, () => git(root, "rev-parse", "HEAD"))
+        )
           throw new Error(
             "Native worker dispatch is held; inspect admission and lane state",
           );
@@ -4481,7 +4496,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           commit(task.id, "create-retried", decision);
           return state;
         }
-        if (run.kind === "creating") requirePrerequisites(task);
+        if (run.kind === "creating") requirePrerequisites(task, run.base);
         const create =
           run.kind === "creating"
             ? () => createWorker(task, run.base, run.worktree)
@@ -5860,7 +5875,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         return laneField(state.runs[task.id] ?? taskLane(task));
       }
 
-      function dispatchPrerequisitesVerified(task: Task) {
+      function dispatchPrerequisitesVerified(task: Task, base: () => string) {
         return prerequisitesVerified(
           state,
           task,
@@ -5873,20 +5888,27 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               state.owner,
               host.remoteMonitoring?.repository,
             ),
+          (run, merge) => {
+            const pinned = base();
+            return (
+              containsCommit(root, merge.commit, pinned) &&
+              (!merge.automatic || retainsAcceptedPaths(run, [pinned]))
+            );
+          },
         );
       }
 
-      function requirePrerequisites(task: Task) {
-        if (!dispatchPrerequisitesVerified(task))
+      function requirePrerequisites(task: Task, base: string) {
+        if (!dispatchPrerequisitesVerified(task, () => base))
           throw new Error("Native worker dispatch is held by prerequisites");
       }
 
-      function dispatchEligible(task: Task) {
+      function dispatchEligible(task: Task, base: () => string) {
         return (
           task.intake !== "planned" &&
           !fullGateBarrier() &&
           !state.runs[task.id] &&
-          dispatchPrerequisitesVerified(task) &&
+          dispatchPrerequisitesVerified(task, base) &&
           (!task.lane || !!config.lightWorker) &&
           !laneHeld(
             state.runs,
@@ -5899,16 +5921,19 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
 
       async function dispatchNext() {
         if (creation?.role === "reviewer") return state;
+        let pinnedBase: string | undefined;
+        const dispatchBase = () =>
+          (pinnedBase ??= git(root, "rev-parse", "HEAD"));
         const next = queue.find(
           (task) =>
             (!creation || task.id === creation.ticket) &&
-            dispatchEligible(task) &&
+            dispatchEligible(task, dispatchBase) &&
             permitsDiscoveryPath(task, config.scope),
         );
         if (!next || !state.owner) return state;
         if (git(root, "status", "--porcelain"))
           throw new Error("Commit existing changes before dispatch");
-        const base = git(root, "rev-parse", "HEAD");
+        const base = dispatchBase();
         const missing = missingBriefFacts(
           next,
           factoryDefinition(directory),
@@ -5993,7 +6018,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const run = state.runs[task.id];
           if (
             !admitsRun(run, "retry-setup") ||
-            !dispatchPrerequisitesVerified(task) ||
             laneHeld(state.runs, runLane(run), "retry-setup", twoLanes, task.id)
           )
             continue;
@@ -6005,6 +6029,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           if (git(root, "status", "--porcelain"))
             throw new Error("Commit existing changes before retrying setup");
           const base = git(root, "rev-parse", "HEAD");
+          if (!dispatchPrerequisitesVerified(task, () => base)) continue;
           if (base !== run.base && existsSync(run.worktree)) {
             requireWorktree(root, run.worktree);
             if (git(run.worktree, "status", "--porcelain"))
@@ -7324,6 +7349,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             next.pending = input.expectPr || input.pr ? "pr" : "push";
           }
           savePublication(storage, input.ticket, next);
+          const connected = currentTools(tools);
+          if (
+            connected &&
+            storage.state.enabled &&
+            !next.pending &&
+            next.review
+          )
+            await moveWatchdog(storage, owner, connected);
           if (!next.pending)
             await reconcilePublications(storage, owner, tools, input.ticket);
           return storage.state;
@@ -7510,16 +7543,11 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       const commit = mainMergeCommit(pull, binding.publication.revision);
       if (!commit) return;
       fetchMain();
+      const upstream = git(root, "rev-parse", "refs/remotes/origin/main");
       const at = verifyMerge(root, run, commit);
-      const advanced =
-        spawnSync("git", [
-          "-C",
-          root,
-          "merge-base",
-          "--is-ancestor",
-          commit,
-          "HEAD",
-        ]).status !== 0;
+      const head = git(root, "rev-parse", "HEAD");
+      const branch = git(root, "symbolic-ref", "HEAD");
+      const advanced = !containsCommit(root, commit, head);
       if (advanced && git(root, "status", "--porcelain")) return;
       const evidence = await readMergeEvidence(
         binding,
@@ -7528,6 +7556,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         storage,
         pull,
       );
+      if (
+        git(root, "rev-parse", "HEAD") !== head ||
+        git(root, "symbolic-ref", "HEAD") !== branch ||
+        !tracksMonitoredMain(storage.state) ||
+        git(root, "rev-parse", "refs/remotes/origin/main") !== upstream ||
+        !retainsAcceptedPaths(run, [commit, upstream, advanced ? commit : head])
+      )
+        return;
       if (advanced) {
         if (git(root, "status", "--porcelain")) return;
         git(
@@ -7539,14 +7575,59 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           "merge",
           "--ff-only",
           "--no-autostash",
+          "--no-overwrite-ignore",
           commit,
         );
       }
-      return { merge: { pr, commit, at, evidence }, advanced };
+      return {
+        merge: { pr, commit, at, evidence, automatic: true as const },
+        advanced,
+      };
     } catch {
       // Retry on the next wake without releasing dependents on incomplete proof.
       return;
     }
+  }
+
+  function retainsAcceptedPaths(run: LandedRun, trees: string[]) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const paths = execFileSync(
+      "git",
+      [
+        "-C",
+        root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        base,
+        run.revision,
+        "--",
+      ],
+      { encoding: "utf8" },
+    )
+      .split("\0")
+      .filter(Boolean);
+    // Ambiguous edits to accepted paths require explicit owner reconciliation.
+    return new Set(trees)
+      .values()
+      .every(
+        (tree) =>
+          spawnSync("git", [
+            "-C",
+            root,
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            run.revision,
+            tree,
+            "--",
+            ...paths,
+          ]).status === 0,
+      );
   }
 
   async function reconcileMainMerges(
