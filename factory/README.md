@@ -1515,6 +1515,8 @@ invalid pagination make the evidence unusable. A refusal leaves the ticket accep
 
 Without an explicit rename mapping, owner recording checks the accepted paths against the
 accepted tree or the tree Git computes by integrating the accepted change without conflicts.
+An absent path proves a deletion only if it was present before the merge. Otherwise the merge
+must prove the change without inferring a rename destination.
 Dispatch compares those paths with the recorded merge on the pinned worker base, so a later
 revert holds dependents.
 
@@ -1538,7 +1540,8 @@ For an enabled factory tracking `origin/main`, native reconciliation checks conf
 PRs using the saved PR number and exact revision. A PR must target `main`. GitHub evidence and
 the same Git and terminal CI/review checks as `record-merge` must pass. Automatic recording
 also checks that the accepted paths match in the merge tree, fetched `origin/main`, and the
-checkout that will be used. A fast-forward refuses dirty or diverged checkouts and will not
+checkout that will be used, and that accepted deletions were present in the first parent.
+A fast-forward refuses dirty or diverged checkouts and will not
 overwrite ignored files. The next reconcile reloads the checkout's inputs after a fast-forward.
 Dependents wait until the merge is recorded and is an ancestor of their pinned dispatch base.
 This does not admit planned tickets. Confirming a PR from a connected owner rearms the watchdog

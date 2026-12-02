@@ -755,12 +755,42 @@ async function prepareMainMerge(
     ]),
   );
   f.git("commit", "-qam", "queue");
-  const { base, revision, commit } = await makeFixtureMerge(f, mode);
+  const { base, revision, commit } =
+    mode === "dropped-deletion"
+      ? await makeDroppedDeletionMerge(f)
+      : await makeFixtureMerge(f, mode);
   f.git("push", "origin", "main");
   f.git("reset", "--hard", revision);
   if (mode === "ignored-file")
     await Bun.write(join(f.root, "local.txt"), "private\n");
   return { base, revision, commit };
+}
+
+async function makeDroppedDeletionMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+) {
+  await Bun.write(join(f.root, "old.txt"), "keep or delete\n");
+  f.git("add", "old.txt");
+  f.git("commit", "-qm", "add path to delete");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("push", "-u", "origin", "main");
+  f.git("checkout", "-qb", "release");
+  f.git("rm", "old.txt");
+  f.git("commit", "-qm", "delete candidate path");
+  const revision = f.git("rev-parse", "HEAD");
+  f.git("checkout", "-q", "main");
+  f.git("mv", "old.txt", "kept.txt");
+  f.git("commit", "-qm", "rename upstream");
+  f.git(
+    "merge",
+    "--no-ff",
+    "-qm",
+    "keep renamed path",
+    "-s",
+    "ours",
+    "release",
+  );
+  return { base, revision, commit: f.git("rev-parse", "HEAD") };
 }
 
 async function makeFixtureMerge(
@@ -1006,7 +1036,7 @@ test.each([
   15_000,
 );
 
-test.each(["discarded-change", "relocated-change"])(
+test.each(["discarded-change", "relocated-change", "dropped-deletion"])(
   "owner cannot record a merge that discarded the accepted paths (%s)",
   async (mode) => {
     const fixture = await mainMergeFixture(mode);
@@ -1019,6 +1049,7 @@ test.each(["discarded-change", "relocated-change"])(
     );
     expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
     expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
   },
 );
 

@@ -7560,7 +7560,11 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       if (
         !isDeepStrictEqual(mainCheckout(), before) ||
         !tracksMonitoredMain(storage.state) ||
-        !retainsAcceptedPaths(run, [commit, upstream, advanced ? commit : head])
+        !matchesDirectMerge(run, `${commit}^1`, [
+          commit,
+          upstream,
+          advanced ? commit : head,
+        ])
       )
         return;
       if (advanced) fastForwardVerifiedMain(commit);
@@ -7605,13 +7609,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     return changedTreePaths(base, run.revision);
   }
 
-  function changedTreePaths(from: string, to: string) {
+  function changedTreePaths(from: string, to: string, filter = "") {
     const raw = execFileSync("git", [
       "-C",
       root,
       "diff",
       "--name-only",
       "--no-renames",
+      `--diff-filter=${filter}`,
       "--ignore-submodules=none",
       "-z",
       from,
@@ -7652,8 +7657,21 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       );
   }
 
+  function deletionsHavePreimage(run: LandedRun, before: string) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const deleted = changedTreePaths(base, run.revision, "D");
+    if (deleted.length === 0) return true;
+    const missing = new Set(changedTreePaths(base, before, "D"));
+    return deleted.every((path) => !missing.has(path));
+  }
+
+  function matchesDirectMerge(run: LandedRun, before: string, trees: string[]) {
+    return (
+      deletionsHavePreimage(run, before) && retainsAcceptedPaths(run, trees)
+    );
+  }
+
   function requireMergeTree(run: LandedRun, commit: string) {
-    if (retainsAcceptedPaths(run, [commit])) return;
     const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
     const parents = git(root, "show", "-s", "--format=%P", commit).split(" ");
     const count = git(
@@ -7664,6 +7682,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       `${base}..${run.revision}`,
     );
     const before = parents.length > 1 ? `${commit}^1` : `${commit}~${count}`;
+    if (matchesDirectMerge(run, before, [commit])) return;
     try {
       if (
         git(root, "merge-base", "--all", before, run.revision) ===
