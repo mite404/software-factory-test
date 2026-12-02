@@ -2047,13 +2047,9 @@ function prerequisitesVerified(
   return task.after.every((id) => {
     const run = state.runs[id];
     const publication = publicationForTicket(state, id);
-    return (
-      fullyVerified(run, publication) &&
-      (run?.kind !== "done" || !run.merge || mergeInBase(run, run.merge)) &&
-      (!publication ||
-        (run?.kind === "done" && !!run.merge) ||
-        freshlyVerified(publication, run))
-    );
+    if (run?.kind !== "done" || !fullyVerified(run, publication)) return false;
+    if (run.merge) return mergeInBase(run, run.merge);
+    return !publication || freshlyVerified(publication, run);
   });
 }
 
@@ -7543,12 +7539,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       const commit = mainMergeCommit(pull, binding.publication.revision);
       if (!commit) return;
       fetchMain();
-      const upstream = git(root, "rev-parse", "refs/remotes/origin/main");
+      const before = mainCheckout();
+      const { head, upstream } = before;
       const at = verifyMerge(root, run, commit);
-      const head = git(root, "rev-parse", "HEAD");
-      const branch = git(root, "symbolic-ref", "HEAD");
       const advanced = !containsCommit(root, commit, head);
-      if (advanced && git(root, "status", "--porcelain")) return;
       const evidence = await readMergeEvidence(
         binding,
         { ticket, pr, commit },
@@ -7557,28 +7551,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         pull,
       );
       if (
-        git(root, "rev-parse", "HEAD") !== head ||
-        git(root, "symbolic-ref", "HEAD") !== branch ||
+        !isDeepStrictEqual(mainCheckout(), before) ||
         !tracksMonitoredMain(storage.state) ||
-        git(root, "rev-parse", "refs/remotes/origin/main") !== upstream ||
         !retainsAcceptedPaths(run, [commit, upstream, advanced ? commit : head])
       )
         return;
-      if (advanced) {
-        if (git(root, "status", "--porcelain")) return;
-        git(
-          root,
-          "-c",
-          "core.hooksPath=/dev/null",
-          "-c",
-          "submodule.recurse=false",
-          "merge",
-          "--ff-only",
-          "--no-autostash",
-          "--no-overwrite-ignore",
-          commit,
-        );
-      }
+      if (advanced) fastForwardVerifiedMain(commit);
       return {
         merge: { pr, commit, at, evidence, automatic: true as const },
         advanced,
@@ -7587,6 +7565,31 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       // Retry on the next wake without releasing dependents on incomplete proof.
       return;
     }
+  }
+
+  function fastForwardVerifiedMain(commit: string) {
+    if (git(root, "status", "--porcelain"))
+      throw new Error("Checkout changed during merge verification");
+    git(
+      root,
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "submodule.recurse=false",
+      "merge",
+      "--ff-only",
+      "--no-autostash",
+      "--no-overwrite-ignore",
+      commit,
+    );
+  }
+
+  function mainCheckout() {
+    return {
+      head: git(root, "rev-parse", "HEAD"),
+      branch: git(root, "symbolic-ref", "HEAD"),
+      upstream: git(root, "rev-parse", "refs/remotes/origin/main"),
+    };
   }
 
   function retainsAcceptedPaths(run: LandedRun, trees: string[]) {

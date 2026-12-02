@@ -738,6 +738,154 @@ function quality(
   };
 }
 
+async function mainMergeFixture(mode: string) {
+  const f = await preparationFixture(() => "");
+  const late = mode === "late-publication";
+  const remote = join(f.root, ".git", "disposable.git");
+  f.git("init", "--bare", "-q", remote);
+  f.git("branch", "-M", "main");
+  f.git("remote", "add", "origin", remote);
+  await Bun.write(
+    join(f.root, "tickets.json"),
+    JSON.stringify([
+      { id: "A", brief: "First", after: [] },
+      ...(!late ? [{ id: "B", brief: "Next", after: ["A"] }] : []),
+    ]),
+  );
+  f.git("commit", "-qam", "queue");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("push", "-u", "origin", "main");
+  f.git("checkout", "-qb", "release");
+  if (mode === "ignored-file") {
+    await Bun.write(join(f.root, ".gitignore"), "local.txt\n");
+    f.git("add", ".gitignore");
+  }
+  await Bun.write(join(f.root, "result.txt"), "published\n");
+  f.git("add", "result.txt");
+  f.git("commit", "-qm", "candidate");
+  const revision = f.git("rev-parse", "HEAD");
+  if (late) f.git("push", "origin", "release");
+  f.git("checkout", "-q", "main");
+  if (mode === "ignored-file") {
+    await Bun.write(join(f.root, "local.txt"), "upstream\n");
+    f.git("add", "-f", "local.txt");
+    f.git("commit", "-qm", "track local path");
+  }
+  f.git(
+    "merge",
+    "--no-ff",
+    "-qm",
+    "merge PR",
+    ...(mode === "discarded-change" ? ["-s", "ours"] : []),
+    "release",
+  );
+  const commit = f.git("rev-parse", "HEAD");
+  if (mode === "shadowed-upstream") {
+    f.git("revert", "-m", "1", "--no-edit", commit);
+    f.git("tag", "origin/main", commit);
+  }
+  f.git("push", "origin", "main");
+  f.git("reset", "--hard", revision);
+  if (mode === "ignored-file")
+    await Bun.write(join(f.root, "local.txt"), "private\n");
+  const owner = "T-owner" as const;
+  const repository = "fixture/disposable";
+  const engine = f.factory();
+  const storage = openPersistence(engine.directory, []);
+  storage.commit(
+    {
+      enabled: true,
+      owner,
+      runs: {
+        A: {
+          kind: "done",
+          revision,
+          attempt: 1,
+          acceptedBase: base,
+          thread: "T-first",
+          insight: "First verified",
+        },
+      },
+      ...(!late && {
+        publications: {
+          A: {
+            repository,
+            branch: "release",
+            revision,
+            attempt: 1,
+            worker: "T-first",
+            coordinator: owner,
+            ci: { available: false, coverage: { status: "absent" } },
+            review: {
+              pr: 7,
+              available: false,
+              coverage: { status: "absent" },
+            },
+          },
+        },
+      }),
+    },
+    "A",
+    "fixture",
+    "accepted and published",
+  );
+  storage.close();
+  let merged = false;
+  let green = true;
+  f.host.readPullRequest = () => ({
+    state: merged ? "MERGED" : "OPEN",
+    head: revision,
+    base: "main",
+    merge: merged ? commit : null,
+    checks: [
+      {
+        __typename: "StatusContext",
+        context: "quality",
+        state: green ? "SUCCESS" : "FAILURE",
+      },
+    ],
+  });
+  f.host.remoteMonitoring = {
+    repository,
+    async ci() {
+      return quality(revision, "passed");
+    },
+    async review() {
+      return { revision, finding: null };
+    },
+    async subscription() {
+      return "fixture-watch";
+    },
+    async subscribe() {
+      throw new Error("Unexpected subscription");
+    },
+  };
+  let creates = 0;
+  f.host.create = async () => {
+    creates++;
+    return "T-second";
+  };
+  f.host.send = async () => {};
+  return {
+    f,
+    engine,
+    late,
+    owner,
+    revision,
+    base,
+    commit,
+    get creates() {
+      return creates;
+    },
+    setMerged(value: boolean) {
+      merged = value;
+    },
+    setGreen(value: boolean) {
+      green = value;
+    },
+  };
+}
+
 test.each([
   "fast-forward",
   "restart",
@@ -748,133 +896,8 @@ test.each([
 ])(
   "watchdog records a verified main merge and dispatches once (%s)",
   async (mode) => {
-    const f = await preparationFixture(() => "");
-    const late = mode === "late-publication";
-    const remote = join(f.root, ".git", "disposable.git");
-    f.git("init", "--bare", "-q", remote);
-    f.git("branch", "-M", "main");
-    f.git("remote", "add", "origin", remote);
-    await Bun.write(
-      join(f.root, "tickets.json"),
-      JSON.stringify([
-        { id: "A", brief: "First", after: [] },
-        ...(!late ? [{ id: "B", brief: "Next", after: ["A"] }] : []),
-      ]),
-    );
-    f.git("commit", "-qam", "queue");
-    const base = f.git("rev-parse", "HEAD");
-    f.git("push", "-u", "origin", "main");
-    f.git("checkout", "-qb", "release");
-    if (mode === "ignored-file") {
-      await Bun.write(join(f.root, ".gitignore"), "local.txt\n");
-      f.git("add", ".gitignore");
-    }
-    await Bun.write(join(f.root, "result.txt"), "published\n");
-    f.git("add", "result.txt");
-    f.git("commit", "-qm", "candidate");
-    const revision = f.git("rev-parse", "HEAD");
-    if (late) f.git("push", "origin", "release");
-    f.git("checkout", "-q", "main");
-    if (mode === "ignored-file") {
-      await Bun.write(join(f.root, "local.txt"), "upstream\n");
-      f.git("add", "-f", "local.txt");
-      f.git("commit", "-qm", "track local path");
-    }
-    f.git(
-      "merge",
-      "--no-ff",
-      "-qm",
-      "merge PR",
-      ...(mode === "discarded-change" ? ["-s", "ours"] : []),
-      "release",
-    );
-    const commit = f.git("rev-parse", "HEAD");
-    if (mode === "shadowed-upstream") {
-      f.git("revert", "-m", "1", "--no-edit", commit);
-      f.git("tag", "origin/main", commit);
-    }
-    f.git("push", "origin", "main");
-    f.git("reset", "--hard", revision);
-    if (mode === "ignored-file")
-      await Bun.write(join(f.root, "local.txt"), "private\n");
-    const owner = "T-owner";
-    const repository = "fixture/disposable";
-    const engine = f.factory();
-    const storage = openPersistence(engine.directory, []);
-    storage.commit(
-      {
-        enabled: true,
-        owner,
-        runs: {
-          A: {
-            kind: "done",
-            revision,
-            attempt: 1,
-            acceptedBase: base,
-            thread: "T-first",
-            insight: "First verified",
-          },
-        },
-        ...(!late && {
-          publications: {
-            A: {
-              repository,
-              branch: "release",
-              revision,
-              attempt: 1,
-              worker: "T-first",
-              coordinator: owner,
-              ci: { available: false, coverage: { status: "absent" } },
-              review: {
-                pr: 7,
-                available: false,
-                coverage: { status: "absent" },
-              },
-            },
-          },
-        }),
-      },
-      "A",
-      "fixture",
-      "accepted and published",
-    );
-    storage.close();
-    let merged = false;
-    let green = true;
-    f.host.readPullRequest = () => ({
-      state: merged ? "MERGED" : "OPEN",
-      head: revision,
-      base: "main",
-      merge: merged ? commit : null,
-      checks: [
-        {
-          __typename: "StatusContext",
-          context: "quality",
-          state: green ? "SUCCESS" : "FAILURE",
-        },
-      ],
-    });
-    f.host.remoteMonitoring = {
-      repository,
-      async ci() {
-        return quality(revision, "passed");
-      },
-      async review() {
-        return { revision, finding: null };
-      },
-      async subscription() {
-        return "fixture-watch";
-      },
-      async subscribe() {
-        throw new Error("Unexpected subscription");
-      },
-    };
-    let creates = 0;
-    f.host.create = async () => {
-      creates++;
-      return "T-second";
-    };
-    f.host.send = async () => {};
+    const fixture = await mainMergeFixture(mode);
+    const { f, engine, late, owner, revision, base, commit } = fixture;
     if (late) {
       const { tools, schedules } = watchdogFixture();
       await engine.tick("reconcile", owner, undefined, undefined, tools);
@@ -886,12 +909,12 @@ test.each([
       return;
     }
     expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
-    merged = true;
-    green = false;
+    fixture.setMerged(true);
+    fixture.setGreen(false);
     expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
     expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
     expect(f.git("rev-parse", "HEAD")).toBe(revision);
-    green = true;
+    fixture.setGreen(true);
     if (
       ["discarded-change", "ignored-file", "shadowed-upstream"].includes(mode)
     ) {
@@ -900,7 +923,7 @@ test.each([
       expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty(
         "merge",
       );
-      expect(creates).toBe(0);
+      expect(fixture.creates).toBe(0);
       if (mode === "ignored-file")
         expect(await Bun.file(join(f.root, "local.txt")).text()).toBe(
           "private\n",
@@ -915,7 +938,7 @@ test.each([
       expect(await engine.tick("reconcile").catch(String)).toContain(
         "Commit existing changes before dispatch",
       );
-      expect(creates).toBe(0);
+      expect(fixture.creates).toBe(0);
       expect(await Bun.file(edit).text()).toBe("leave intact\n");
       await rm(edit);
     } else {
@@ -940,7 +963,7 @@ test.each([
       thread: "T-second",
       base: commit,
     });
-    expect(creates).toBe(1);
+    expect(fixture.creates).toBe(1);
     expect(
       factoryEvents(engine.directory)?.filter(
         ({ action }) => action === "merge-recorded",
