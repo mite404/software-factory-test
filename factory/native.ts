@@ -7602,22 +7602,24 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
 
   function acceptedPaths(run: LandedRun) {
     const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
-    return execFileSync(
-      "git",
-      [
-        "-C",
-        root,
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "-z",
-        base,
-        run.revision,
-        "--",
-      ],
-      { encoding: "utf8" },
-    )
+    return changedTreePaths(base, run.revision);
+  }
+
+  function changedTreePaths(from: string, to: string) {
+    const raw = execFileSync("git", [
+      "-C",
+      root,
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "--ignore-submodules=none",
+      "-z",
+      from,
+      to,
+      "--",
+    ]);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(raw)
       .split("\0")
       .filter(Boolean);
   }
@@ -7675,12 +7677,27 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           before,
           run.revision,
         );
-        if (retainsAcceptedPaths(run, [commit], expected)) return;
+        if (matchesExpectedMerge(run, before, expected, commit)) return;
       }
     } catch {
       // A conflict or unavailable preimage is not proof of the intended change.
     }
     throw new Error("Merge does not retain the accepted paths");
+  }
+
+  function matchesExpectedMerge(
+    run: LandedRun,
+    before: string,
+    expected: string,
+    commit: string,
+  ) {
+    // Inferred renames need explicit owner mappings; dispatch only checks accepted paths.
+    return (
+      isDeepStrictEqual(
+        new Set(changedTreePaths(before, expected)),
+        new Set(acceptedPaths(run)),
+      ) && retainsAcceptedPaths(run, [commit], expected)
+    );
   }
 
   async function reconcileMainMerges(

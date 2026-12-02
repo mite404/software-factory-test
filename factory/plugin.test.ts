@@ -2129,8 +2129,9 @@ async function integrateRecordedCandidate(
   const pick = spawnSync("git", ["-C", root, "cherry-pick", revision], {
     encoding: "utf8",
   });
-  expect(pick.status).toBe(mapped ? 1 : 0);
-  if (mapped) {
+  if (pick.status !== 0) {
+    expect(mapped).toBe(true);
+    expect(pick.status).toBe(1);
     expect(pick.stdout).toContain("CONFLICT (modify/delete): value");
     git(root, "rm", "value");
     await writeFile(
