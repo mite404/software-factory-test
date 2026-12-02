@@ -738,8 +738,10 @@ function quality(
   };
 }
 
-async function mainMergeFixture(mode: string) {
-  const f = await preparationFixture(() => "");
+async function prepareMainMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  mode: string,
+) {
   const late = mode === "late-publication";
   const remote = join(f.root, ".git", "disposable.git");
   f.git("init", "--bare", "-q", remote);
@@ -753,6 +755,25 @@ async function mainMergeFixture(mode: string) {
     ]),
   );
   f.git("commit", "-qam", "queue");
+  const { base, revision, commit } = await makeFixtureMerge(f, mode);
+  f.git("push", "origin", "main");
+  f.git("reset", "--hard", revision);
+  if (mode === "ignored-file")
+    await Bun.write(join(f.root, "local.txt"), "private\n");
+  return { base, revision, commit };
+}
+
+async function makeFixtureMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  mode: string,
+) {
+  const relocated = mode === "relocated-change";
+  const resultPath = join(f.root, "result.txt");
+  if (relocated) {
+    await Bun.write(resultPath, "first\nsecond\nthird\n");
+    f.git("add", "result.txt");
+    f.git("commit", "-qm", "add guard sites");
+  }
   const base = f.git("rev-parse", "HEAD");
   f.git("push", "-u", "origin", "main");
   f.git("checkout", "-qb", "release");
@@ -760,11 +781,14 @@ async function mainMergeFixture(mode: string) {
     await Bun.write(join(f.root, ".gitignore"), "local.txt\n");
     f.git("add", ".gitignore");
   }
-  await Bun.write(join(f.root, "result.txt"), "published\n");
+  await Bun.write(
+    resultPath,
+    relocated ? "first\nguard\nsecond\nthird\n" : "published\n",
+  );
   f.git("add", "result.txt");
   f.git("commit", "-qm", "candidate");
   const revision = f.git("rev-parse", "HEAD");
-  if (late) f.git("push", "origin", "release");
+  if (mode === "late-publication") f.git("push", "origin", "release");
   f.git("checkout", "-q", "main");
   if (mode === "ignored-file") {
     await Bun.write(join(f.root, "local.txt"), "upstream\n");
@@ -776,18 +800,27 @@ async function mainMergeFixture(mode: string) {
     "--no-ff",
     "-qm",
     "merge PR",
-    ...(mode === "discarded-change" ? ["-s", "ours"] : []),
+    ...(["discarded-change", "relocated-change"].includes(mode)
+      ? ["-s", "ours"]
+      : []),
     "release",
   );
+  if (relocated) {
+    await Bun.write(resultPath, "first\nsecond\nguard\nthird\n");
+    f.git("commit", "--amend", "--no-edit", "-a");
+  }
   const commit = f.git("rev-parse", "HEAD");
   if (mode === "shadowed-upstream") {
     f.git("revert", "-m", "1", "--no-edit", commit);
     f.git("tag", "origin/main", commit);
   }
-  f.git("push", "origin", "main");
-  f.git("reset", "--hard", revision);
-  if (mode === "ignored-file")
-    await Bun.write(join(f.root, "local.txt"), "private\n");
+  return { base, revision, commit };
+}
+
+async function mainMergeFixture(mode: string) {
+  const f = await preparationFixture(() => "");
+  const { base, revision, commit } = await prepareMainMerge(f, mode);
+  const late = mode === "late-publication";
   const owner = "T-owner" as const;
   const repository = "fixture/disposable";
   const engine = f.factory();
@@ -973,18 +1006,21 @@ test.each([
   15_000,
 );
 
-test("owner cannot record a merge that discarded the accepted paths", async () => {
-  const fixture = await mainMergeFixture("discarded-change");
-  const { f, engine, owner, commit } = fixture;
-  fixture.setMerged(true);
-  f.git("merge", "--ff-only", commit);
-  await rejects(
-    engine.recordMerge({ ticket: "A", pr: 7, commit }, owner),
-    /does not retain the accepted paths/,
-  );
-  expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
-  expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
-});
+test.each(["discarded-change", "relocated-change"])(
+  "owner cannot record a merge that discarded the accepted paths (%s)",
+  async (mode) => {
+    const fixture = await mainMergeFixture(mode);
+    const { f, engine, owner, commit } = fixture;
+    fixture.setMerged(true);
+    f.git("reset", "--hard", commit);
+    await rejects(
+      engine.recordMerge({ ticket: "A", pr: 7, commit }, owner),
+      /does not retain the accepted paths/,
+    );
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+  },
+);
 
 test("an unchanged ignored-file collision writes no monitoring event", async () => {
   const fixture = await mainMergeFixture("ignored-file");

@@ -7654,6 +7654,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     if (retainsAcceptedPaths(run, [commit])) return;
     const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
     const paths = acceptedPaths(run);
+    const parents = git(root, "show", "-s", "--format=%P", commit).split(" ");
+    const count = git(
+      root,
+      "rev-list",
+      "--count",
+      "--first-parent",
+      `${base}..${run.revision}`,
+    );
+    const before = parents.length > 1 ? `${commit}^1` : `${commit}~${count}`;
     function delta(from: string, to: string) {
       const patch = execFileSync(
         "git",
@@ -7665,6 +7674,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           "--no-ext-diff",
           "--no-textconv",
           "--no-renames",
+          "--ignore-submodules=none",
           "--binary",
           "-U0",
           from,
@@ -7674,9 +7684,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         ],
         { encoding: "utf8" },
       );
-      return patchID(root, patch);
+      // Blob IDs may change with surrounding text; hunk coordinates and bytes may not.
+      return patch
+        .replace(/^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]+)?\n/gm, "")
+        .replace(/^(@@ -[\d,]+ \+[\d,]+ @@).*$/gm, "$1");
     }
-    if (delta(base, run.revision) !== delta(`${commit}^1`, commit))
+    if (delta(base, run.revision) !== delta(before, commit))
       throw new Error("Merge does not retain the accepted paths");
   }
 
