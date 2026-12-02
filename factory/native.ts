@@ -1362,20 +1362,26 @@ function verifyMerge(
       .filter(Boolean)
       .map((revision) => {
         const patch = diff("show", "--format=", revision, "--");
-        return patchID(root, patch, mapping);
+        return { revision, id: patchID(root, patch, mapping) };
       });
-  const landed = Map.groupBy(patches(commit).filter(Boolean), (patch) => patch);
+  const landed = Map.groupBy(
+    patches(commit).filter(({ id }) => id),
+    ({ id }) => id,
+  );
   if (!landed.has(accepted)) {
     const required = patches(run.revision, renames);
     if (
       required.length === 0 ||
-      !required.every((patch) => landed.get(patch)?.pop())
+      !required.every(({ id }) => landed.get(id)?.pop())
     )
       throw new Error("Merge commit does not contain the accepted change");
   }
-  return new Date(
-    git(root, "show", "-s", "--format=%cI", commit),
-  ).toISOString();
+  return {
+    at: new Date(git(root, "show", "-s", "--format=%cI", commit)).toISOString(),
+    combinedAtTip:
+      landed.get(accepted)?.some(({ revision }) => revision === commit) ===
+      true,
+  };
 }
 
 function requireWorktree(root: string, worktree: string) {
@@ -2782,7 +2788,7 @@ function verifiedLanding(
     workerModel: checkpoint.workerModel,
     insight: evidence.decision,
   };
-  const at = verifyMerge(root, done, evidence.commit, evidence.renames);
+  const { at } = verifyMerge(root, done, evidence.commit, evidence.renames);
   try {
     git(root, "merge-base", "--is-ancestor", evidence.commit, "HEAD");
   } catch {
@@ -7548,7 +7554,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       fetchMain();
       const before = mainCheckout();
       const { head, upstream } = before;
-      const at = verifyMerge(root, run, commit);
+      const { at } = verifyMerge(root, run, commit);
       const advanced = !containsCommit(root, commit, head);
       const { evidence, terminal } = await readMergeEvidence(
         binding,
@@ -7671,9 +7677,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     );
   }
 
-  function requireMergeTree(run: LandedRun, commit: string) {
-    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+  function mergePreimage(
+    run: LandedRun,
+    commit: string,
+    combinedAtTip: boolean,
+  ) {
     const parents = git(root, "show", "-s", "--format=%P", commit).split(" ");
+    if (parents.length > 1 || combinedAtTip) return `${commit}^1`;
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
     const count = git(
       root,
       "rev-list",
@@ -7681,7 +7692,16 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       "--first-parent",
       `${base}..${run.revision}`,
     );
-    const before = parents.length > 1 ? `${commit}^1` : `${commit}~${count}`;
+    return `${commit}~${count}`;
+  }
+
+  function requireMergeTree(
+    run: LandedRun,
+    commit: string,
+    combinedAtTip: boolean,
+  ) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const before = mergePreimage(run, commit, combinedAtTip);
     if (matchesDirectMerge(run, before, [commit])) return;
     try {
       if (
@@ -7801,8 +7821,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             return mergeReceipt(persistence);
           }
           const binding = mergePublication(state, ticket, pr, owner);
-          const at = verifyMerge(root, run, commit, renames);
-          if (!renames) requireMergeTree(run, commit);
+          const { at, combinedAtTip } = verifyMerge(root, run, commit, renames);
+          if (!renames) requireMergeTree(run, commit, combinedAtTip);
           const { evidence, terminal } = await readMergeEvidence(
             binding,
             input,

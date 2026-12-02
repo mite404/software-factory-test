@@ -3139,6 +3139,7 @@ async function repeatedPatchRangeFixture() {
 
 async function acceptedRangeFixture(landing: string) {
   if (landing.startsWith("repeated-")) return repeatedPatchRangeFixture();
+  if (landing === "squashed") return squashDeletionRangeFixture();
   const f = await preparationFixture(() => "");
   const base = f.git("rev-parse", "HEAD");
   f.git("worktree", "add", "--detach", f.worktree, base);
@@ -3164,6 +3165,50 @@ async function acceptedRangeFixture(landing: string) {
   return { f, base, commits, revision: workerGit("rev-parse", "HEAD") };
 }
 
+async function squashDeletionRangeFixture() {
+  const f = await preparationFixture(() => "");
+  await writeFile(join(f.root, "old.txt"), "delete this\n");
+  f.git("add", "old.txt");
+  f.git("commit", "-qm", "add path to accepted base");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("worktree", "add", "--detach", f.worktree, base);
+  f.git("-C", f.worktree, "rm", "old.txt");
+  f.git("-C", f.worktree, "commit", "-qm", "delete old path");
+  await writeFile(join(f.worktree, "second"), "add another change\n");
+  f.git("-C", f.worktree, "add", "second");
+  f.git("-C", f.worktree, "commit", "-qm", "add second change");
+  return {
+    f,
+    base,
+    commits: [],
+    revision: f.git("-C", f.worktree, "rev-parse", "HEAD"),
+  };
+}
+
+async function landRangeOnAdvancedTarget(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  commits: string[],
+  landing: string,
+) {
+  await writeFile(join(f.root, "unrelated"), "upstream change\n");
+  f.git("add", "unrelated");
+  f.git("commit", "-qm", "advance target");
+  if (landing === "altered") {
+    f.git("cherry-pick", commits[0]!);
+    await writeFile(join(f.root, "second"), "altered change\n");
+    f.git("add", "second");
+    f.git("commit", "-qm", "altered second candidate");
+  } else if (landing.startsWith("empty-") || landing === "no-change") {
+    f.git("commit", "--allow-empty", "-qm", "empty landing");
+  } else {
+    const picks = landing.endsWith("partial") ? commits.slice(0, 1) : commits;
+    for (const pick of picks) {
+      f.git("cherry-pick", pick);
+      expect(f.git("rev-parse", "HEAD")).not.toBe(pick);
+    }
+  }
+}
+
 test.each(
   ["record-landing", "record-merge"].flatMap((action) =>
     [
@@ -3184,25 +3229,11 @@ test.each(
   "$action proves $landing landing without side effects",
   async ({ action, landing }) => {
     const { f, base, commits, revision } = await acceptedRangeFixture(landing);
-    await writeFile(join(f.root, "unrelated"), "upstream change\n");
-    f.git("add", "unrelated");
-    f.git("commit", "-qm", "advance target");
     if (landing === "squashed") {
       f.git("merge", "--squash", revision);
       f.git("commit", "-qm", "squashed candidate");
-    } else if (landing === "altered") {
-      f.git("cherry-pick", commits[0]!);
-      await writeFile(join(f.root, "second"), "altered change\n");
-      f.git("add", "second");
-      f.git("commit", "-qm", "altered second candidate");
-    } else if (landing.startsWith("empty-") || landing === "no-change") {
-      f.git("commit", "--allow-empty", "-qm", "empty landing");
     } else {
-      const picks = landing.endsWith("partial") ? commits.slice(0, 1) : commits;
-      for (const pick of picks) {
-        f.git("cherry-pick", pick);
-        expect(f.git("rev-parse", "HEAD")).not.toBe(pick);
-      }
+      await landRangeOnAdvancedTarget(f, commits, landing);
     }
     const commit = f.git("rev-parse", "HEAD");
     const branch = f.git("branch", "--show-current");
