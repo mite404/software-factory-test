@@ -1513,9 +1513,10 @@ must be present. Every check run must be `COMPLETED` with `SUCCESS`, and every s
 be `SUCCESS`. Duplicate names with distinct check IDs are evaluated separately. Repeated IDs or
 invalid pagination make the evidence unusable. A refusal leaves the ticket accepted.
 
-Without an explicit rename mapping, owner recording requires the accepted paths to match the
-merge tree or their accepted patch to match the merge's first-parent delta. Dispatch compares
-those paths with the recorded merge on the pinned worker base, so a later revert holds dependents.
+Without an explicit rename mapping, owner recording checks the accepted paths against the
+accepted tree or the tree Git computes by integrating the accepted change without conflicts.
+Dispatch compares those paths with the recorded merge on the pinned worker base, so a later
+revert holds dependents.
 
 After explicit operator approval, pass a nonempty `decision` to record an exception for a failed
 check policy or a nonstandard parent count. This does not waive upstream or patch proof, PR

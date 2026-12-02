@@ -7653,7 +7653,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
   function requireMergeTree(run: LandedRun, commit: string) {
     if (retainsAcceptedPaths(run, [commit])) return;
     const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
-    const paths = acceptedPaths(run);
     const parents = git(root, "show", "-s", "--format=%P", commit).split(" ");
     const count = git(
       root,
@@ -7663,34 +7662,25 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       `${base}..${run.revision}`,
     );
     const before = parents.length > 1 ? `${commit}^1` : `${commit}~${count}`;
-    function delta(from: string, to: string) {
-      const patch = execFileSync(
-        "git",
-        [
-          "-C",
+    try {
+      if (
+        git(root, "merge-base", "--all", before, run.revision) ===
+        git(root, "rev-parse", base)
+      ) {
+        const expected = git(
           root,
-          "--literal-pathspecs",
-          "diff",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--ignore-submodules=none",
-          "--binary",
-          "-U0",
-          from,
-          to,
-          "--",
-          ...paths,
-        ],
-        { encoding: "utf8" },
-      );
-      // Blob IDs may change with surrounding text; hunk coordinates and bytes may not.
-      return patch
-        .replace(/^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]+)?\n/gm, "")
-        .replace(/^(@@ -[\d,]+ \+[\d,]+ @@).*$/gm, "$1");
+          "merge-tree",
+          "--write-tree",
+          "--no-messages",
+          before,
+          run.revision,
+        );
+        if (retainsAcceptedPaths(run, [commit], expected)) return;
+      }
+    } catch {
+      // A conflict or unavailable preimage is not proof of the intended change.
     }
-    if (delta(base, run.revision) !== delta(before, commit))
-      throw new Error("Merge does not retain the accepted paths");
+    throw new Error("Merge does not retain the accepted paths");
   }
 
   async function reconcileMainMerges(
