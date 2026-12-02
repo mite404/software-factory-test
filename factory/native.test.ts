@@ -973,6 +973,31 @@ test.each([
   15_000,
 );
 
+test("owner cannot record a merge that discarded the accepted paths", async () => {
+  const fixture = await mainMergeFixture("discarded-change");
+  const { f, engine, owner, commit } = fixture;
+  fixture.setMerged(true);
+  f.git("merge", "--ff-only", commit);
+  await rejects(
+    engine.recordMerge({ ticket: "A", pr: 7, commit }, owner),
+    /does not retain the accepted paths/,
+  );
+  expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+  expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+});
+
+test("an unchanged ignored-file collision writes no monitoring event", async () => {
+  const fixture = await mainMergeFixture("ignored-file");
+  const { engine, owner } = fixture;
+  const { tools } = watchdogFixture();
+  fixture.setMerged(true);
+  await engine.tick("reconcile", owner, undefined, undefined, tools);
+  const before = factoryEvents(engine.directory);
+  await engine.tick("reconcile", owner, undefined, undefined, tools);
+  expect(factoryEvents(engine.directory)).toEqual(before);
+  expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+});
+
 test("a confirmed push survives an ambiguous monitoring registration and restart", async () => {
   const f = await preparationFixture(() => "");
   const remote = join(f.root, ".git", "disposable.git");

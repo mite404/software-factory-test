@@ -1513,6 +1513,9 @@ must be present. Every check run must be `COMPLETED` with `SUCCESS`, and every s
 be `SUCCESS`. Duplicate names with distinct check IDs are evaluated separately. Repeated IDs or
 invalid pagination make the evidence unusable. A refusal leaves the ticket accepted.
 
+Without an explicit rename mapping, the merge tree must retain the accepted paths exactly.
+Dispatch checks those same paths on the pinned worker base, so a later revert holds dependents.
+
 After explicit operator approval, pass a nonempty `decision` to record an exception for a failed
 check policy or a nonstandard parent count. This does not waive upstream or patch proof, PR
 identity, a mismatched second parent, or an unavailable, incomplete or unattributed GitHub read.

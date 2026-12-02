@@ -5888,7 +5888,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             const pinned = base();
             return (
               containsCommit(root, merge.commit, pinned) &&
-              (!merge.automatic || retainsAcceptedPaths(run, [pinned]))
+              (!merge.retainedPaths || retainsAcceptedPaths(run, [pinned]))
             );
           },
         );
@@ -7426,7 +7426,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       throw new Error(
         "Monitored merge requires green checks from the same CI attempts after review",
       );
-    publication.ci = current;
     return { ...evidence, monitoredRepository: monitoring.repository };
   }
 
@@ -7445,10 +7444,13 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     storage: ReturnType<typeof openPersistence>,
   ) {
     const ci = await terminalPublicationCI(monitoring, publication);
-    // Keep newer attempts even if this merge is refused or the review read fails.
-    const unverified = { ...ci, available: false };
-    if (!isDeepStrictEqual(unverified, publication.ci)) {
-      publication.ci = unverified;
+    // Save changed evidence without invalidating an identical ordinary CI observation.
+    const observed = {
+      ...ci,
+      available: ci.available && publication.ci.available,
+    };
+    if (!isDeepStrictEqual(observed, publication.ci)) {
+      publication.ci = { ...ci, available: false };
       storage.commit(
         storage.state,
         ticket,
@@ -7558,7 +7560,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         return;
       if (advanced) fastForwardVerifiedMain(commit);
       return {
-        merge: { pr, commit, at, evidence, automatic: true as const },
+        merge: { pr, commit, at, evidence, retainedPaths: true as const },
         advanced,
       };
     } catch {
@@ -7703,16 +7705,18 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               "Merge recording requires a done ticket with full verification",
             );
           if (run.merge) {
-            if (
-              !sameMerge(run.merge, { pr, commit, decision }) ||
-              (persistence.lastEvent(ticket, "merge-recorded") ??
-                run.merge.commit) !== detail
-            )
-              throw new Error("Conflicting merge record");
+            requireSameMerge(
+              persistence,
+              run.merge,
+              { ticket, pr, commit, decision },
+              detail,
+            );
             return mergeReceipt(persistence);
           }
           const binding = mergePublication(state, ticket, pr, owner);
           const at = verifyMerge(root, run, commit, renames);
+          if (!renames && !retainsAcceptedPaths(run, [commit]))
+            throw new Error("Merge does not retain the accepted paths");
           const evidence = await readMergeEvidence(
             binding,
             input,
@@ -7723,7 +7727,13 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             persistence,
             ticket,
             run,
-            { pr, commit, at, evidence },
+            {
+              pr,
+              commit,
+              at,
+              evidence,
+              ...(!renames && { retainedPaths: true }),
+            },
             detail,
             binding?.publication,
           );
@@ -7732,6 +7742,20 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       );
     pending = result;
     return result;
+  }
+
+  function requireSameMerge(
+    persistence: ReturnType<typeof openPersistence>,
+    saved: NonNullable<LandedRun["merge"]>,
+    request: { ticket: string; pr: number; commit: string; decision?: string },
+    detail: string,
+  ) {
+    if (
+      !sameMerge(saved, request) ||
+      (persistence.lastEvent(request.ticket, "merge-recorded") ??
+        saved.commit) !== detail
+    )
+      throw new Error("Conflicting merge record");
   }
 
   function confirmMergedPublication(publication: Publication, pr: number) {
