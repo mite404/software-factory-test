@@ -5888,7 +5888,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             const pinned = base();
             return (
               containsCommit(root, merge.commit, pinned) &&
-              (!merge.retainedPaths || retainsAcceptedPaths(run, [pinned]))
+              (!merge.retainedPaths ||
+                retainsAcceptedPaths(run, [pinned], merge.commit))
             );
           },
         );
@@ -7403,7 +7404,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     pull = readPublishedPR(input.pr),
   ) {
     const parentCount = mergeParents(root, input.commit, pull);
-    if (!binding) return mergeEvidence(pull, parentCount, decision);
+    if (!binding)
+      return { evidence: mergeEvidence(pull, parentCount, decision) };
     const { monitoring, publication } = binding;
     if (pull.head !== publication.revision)
       throw new Error(
@@ -7426,7 +7428,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       throw new Error(
         "Monitored merge requires green checks from the same CI attempts after review",
       );
-    return { ...evidence, monitoredRepository: monitoring.repository };
+    return {
+      evidence: { ...evidence, monitoredRepository: monitoring.repository },
+      terminal: { publication, ci: current },
+    };
   }
 
   function readPublishedPR(pr: number) {
@@ -7545,7 +7550,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       const { head, upstream } = before;
       const at = verifyMerge(root, run, commit);
       const advanced = !containsCommit(root, commit, head);
-      const evidence = await readMergeEvidence(
+      const { evidence, terminal } = await readMergeEvidence(
         binding,
         { ticket, pr, commit },
         undefined,
@@ -7562,6 +7567,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       return {
         merge: { pr, commit, at, evidence, retainedPaths: true as const },
         advanced,
+        terminal,
       };
     } catch {
       // Retry on the next wake without releasing dependents on incomplete proof.
@@ -7594,9 +7600,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     };
   }
 
-  function retainsAcceptedPaths(run: LandedRun, trees: string[]) {
+  function acceptedPaths(run: LandedRun) {
     const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
-    const paths = execFileSync(
+    return execFileSync(
       "git",
       [
         "-C",
@@ -7614,6 +7620,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     )
       .split("\0")
       .filter(Boolean);
+  }
+
+  function retainsAcceptedPaths(
+    run: LandedRun,
+    trees: string[],
+    reference = run.revision,
+  ) {
+    const paths = acceptedPaths(run);
+    if (paths.length === 0) return true;
     // Ambiguous edits to accepted paths require explicit owner reconciliation.
     return new Set(trees)
       .values()
@@ -7627,12 +7642,42 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             "--quiet",
             "--no-ext-diff",
             "--ignore-submodules=none",
-            run.revision,
+            reference,
             tree,
             "--",
             ...paths,
           ]).status === 0,
       );
+  }
+
+  function requireMergeTree(run: LandedRun, commit: string) {
+    if (retainsAcceptedPaths(run, [commit])) return;
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const paths = acceptedPaths(run);
+    function delta(from: string, to: string) {
+      const patch = execFileSync(
+        "git",
+        [
+          "-C",
+          root,
+          "--literal-pathspecs",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-renames",
+          "--binary",
+          "-U0",
+          from,
+          to,
+          "--",
+          ...paths,
+        ],
+        { encoding: "utf8" },
+      );
+      return patchID(root, patch);
+    }
+    if (delta(base, run.revision) !== delta(`${commit}^1`, commit))
+      throw new Error("Merge does not retain the accepted paths");
   }
 
   async function reconcileMainMerges(
@@ -7661,8 +7706,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         pr,
       );
       if (!verified) continue;
-      const { merge, advanced } = verified;
-      saveVerifiedMerge(storage, ticket, run, merge, merge.commit, publication);
+      const { merge, advanced, terminal } = verified;
+      saveVerifiedMerge(storage, ticket, run, merge, merge.commit, terminal);
       if (advanced) return true;
     }
     return false;
@@ -7678,9 +7723,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     run: Extract<Run, { kind: "done" }>,
     merge: NonNullable<typeof run.merge>,
     detail: string,
-    publication?: Publication,
+    terminal?: { publication: Publication; ci: Publication["ci"] },
   ) {
-    if (publication) confirmMergedPublication(publication, merge.pr);
+    if (terminal) {
+      terminal.publication.ci = terminal.ci;
+      confirmMergedPublication(terminal.publication, merge.pr);
+    }
     run.merge = merge;
     storage.commit(storage.state, ticket, "merge-recorded", detail);
   }
@@ -7715,9 +7763,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           }
           const binding = mergePublication(state, ticket, pr, owner);
           const at = verifyMerge(root, run, commit, renames);
-          if (!renames && !retainsAcceptedPaths(run, [commit]))
-            throw new Error("Merge does not retain the accepted paths");
-          const evidence = await readMergeEvidence(
+          if (!renames) requireMergeTree(run, commit);
+          const { evidence, terminal } = await readMergeEvidence(
             binding,
             input,
             decision,
@@ -7735,7 +7782,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               ...(!renames && { retainedPaths: true }),
             },
             detail,
-            binding?.publication,
+            terminal,
           );
           return mergeReceipt(persistence);
         }),

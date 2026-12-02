@@ -1622,6 +1622,16 @@ test.each(["prepared", "no watch", "ended watch"])(
     expect(recorded.runs.A).toMatchObject({
       merge: { pr: 7, commit, evidence: { monitoredRepository: repository } },
     });
+    expect(factoryStatus(engine.directory)).toMatchObject({
+      publications: {
+        A: {
+          ci: {
+            available: true,
+            checks: [{ attempt: ciAttempt, status: "passed" }],
+          },
+        },
+      },
+    });
     await expectRecoveredPreparedPR(scenario, f.root, repository, revision);
     const moved = await engine.handoff(
       { owner: "T-new", decision: "Take over recorded merge" },
