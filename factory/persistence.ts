@@ -68,6 +68,7 @@ export type MergeRecord = {
   pr: number;
   commit: string;
   at: string;
+  retainedPaths?: true;
   evidence?: {
     head: string;
     checks: Record<string, unknown>[];
@@ -2203,8 +2204,9 @@ function validMergeRecord(merge: Record<string, unknown>) {
     typeof merge.at === "string" &&
     Number.isFinite(Date.parse(merge.at)) &&
     validMergeEvidence(merge.evidence) &&
+    (merge.retainedPaths === undefined || merge.retainedPaths === true) &&
     Object.keys(merge).every((key) =>
-      ["pr", "commit", "at", "evidence"].includes(key),
+      ["pr", "commit", "at", "retainedPaths", "evidence"].includes(key),
     )
   );
 }

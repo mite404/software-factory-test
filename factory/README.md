@@ -1513,6 +1513,13 @@ must be present. Every check run must be `COMPLETED` with `SUCCESS`, and every s
 be `SUCCESS`. Duplicate names with distinct check IDs are evaluated separately. Repeated IDs or
 invalid pagination make the evidence unusable. A refusal leaves the ticket accepted.
 
+Without an explicit rename mapping, owner recording checks the accepted paths against the
+accepted tree or the tree Git computes by integrating the accepted change without conflicts.
+An absent path proves a deletion only if it was present before the merge. Otherwise the merge
+must prove the change without inferring a rename destination.
+Dispatch compares those paths with the recorded merge on the pinned worker base, so a later
+revert holds dependents.
+
 After explicit operator approval, pass a nonempty `decision` to record an exception for a failed
 check policy or a nonstandard parent count. This does not waive upstream or patch proof, PR
 identity, a mismatched second parent, or an unavailable, incomplete or unattributed GitHub read.
@@ -1528,6 +1535,26 @@ or omitting a recorded decision or mapping conflicts. Omitted and empty mappings
 historical records remain unchanged and repeat-safe without a decision.
 Recording works while paused, preserves the enabled state, and never dispatches work or changes
 watchdog schedules. Backfill older accepted tickets once from their pull request records.
+
+For an enabled factory tracking `origin/main`, native reconciliation checks confirmed monitored
+PRs using the saved PR number and exact revision. A PR must target `main`. GitHub evidence and
+the same Git and terminal CI/review checks as `record-merge` must pass. Automatic recording
+also checks that the accepted paths match in the merge tree, fetched `origin/main`, and the
+checkout that will be used, and that accepted deletions were present in the first parent.
+A fast-forward refuses dirty or diverged checkouts and will not
+overwrite ignored files. The next reconcile reloads the checkout's inputs after a fast-forward.
+Dependents wait until the merge is recorded and is an ancestor of their pinned dispatch base.
+This does not admit planned tickets. Confirming a PR from a connected owner rearms the watchdog
+if needed. The existing PR subscription can wake the Foreman sooner, but the watchdog does not
+depend on event delivery. Exceptional landings and explicit rename proofs require owner recording.
+
+Both recording actions return `nextTicket` from the saved SQLite queue in its stored order, even
+on a repeat. It names the first ticket without a run whose prerequisites have durable proof, or
+is `null` when none qualifies. For an open publication, ordinary reconciliation must refresh
+remote proof before dispatch, so the receipt does not count that publication. The suggested
+action is `admit` for a planned ticket and `reconcile` otherwise. This is a queue hint, not an
+admission, a lane reservation, or a substitute for the normal dispatch checks. Markdown ticket
+files document scope; only tickets already saved to SQLite participate in this lookup.
 
 Each task in `/api/status` includes `merge: { pr, url, commit, at }` or `merge: null`. The URL comes
 only from the root branch's configured GitHub remote and the validated number. HTTPS and SSH

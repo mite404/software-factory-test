@@ -2116,7 +2116,7 @@ async function integrateRecordedCandidate(
   mapped: boolean,
 ) {
   git(root, "checkout", "-q", "main");
-  await writeFile(join(root, "value"), "main context\nbefore\n");
+  await writeFile(join(root, "value"), "main context\nseparator\nbefore\n");
   await writeFile(join(root, "unrelated"), "main moved\n");
   git(root, "add", ".");
   git(root, "commit", "-qm", "unrelated");
@@ -2129,17 +2129,18 @@ async function integrateRecordedCandidate(
   const pick = spawnSync("git", ["-C", root, "cherry-pick", revision], {
     encoding: "utf8",
   });
-  expect(pick.status).toBe(1);
-  if (mapped) {
+  if (pick.status !== 0) {
+    expect(mapped).toBe(true);
+    expect(pick.status).toBe(1);
     expect(pick.stdout).toContain("CONFLICT (modify/delete): value");
     git(root, "rm", "value");
+    await writeFile(
+      join(root, "landed-value"),
+      "main context\nseparator\nafter\n",
+    );
+    git(root, "add", ".");
+    git(root, "cherry-pick", "--continue");
   }
-  await writeFile(
-    join(root, mapped ? "landed-value" : "value"),
-    "main context\nafter\n",
-  );
-  git(root, "add", ".");
-  git(root, "cherry-pick", "--continue");
   expect(git(root, "rev-parse", "HEAD")).not.toBe(revision);
   git(root, "checkout", "-q", "main");
   git(root, "merge", "--no-ff", "-qm", "merge PR", "integration");
@@ -2186,12 +2187,12 @@ async function recordedMergeFixture(action: string, mapped = false) {
         },
       }),
     );
-    await writeFile(join(root, "value"), "context\nbefore\n");
+    await writeFile(join(root, "value"), "context\nseparator\nbefore\n");
     git(root, "add", ".");
     git(root, "commit", "-qm", "base");
     const base = git(root, "rev-parse", "HEAD");
     git(root, "checkout", "-qb", "accepted");
-    await writeFile(join(root, "value"), "context\nafter\n");
+    await writeFile(join(root, "value"), "context\nseparator\nafter\n");
     git(root, "commit", "-qam", "accepted change");
     const revision = git(root, "rev-parse", "HEAD");
     git(root, "worktree", "add", "--detach", worktree, revision);

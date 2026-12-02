@@ -738,6 +738,333 @@ function quality(
   };
 }
 
+async function prepareMainMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  mode: string,
+) {
+  const late = mode === "late-publication";
+  const remote = join(f.root, ".git", "disposable.git");
+  f.git("init", "--bare", "-q", remote);
+  f.git("branch", "-M", "main");
+  f.git("remote", "add", "origin", remote);
+  await Bun.write(
+    join(f.root, "tickets.json"),
+    JSON.stringify([
+      { id: "A", brief: "First", after: [] },
+      ...(!late ? [{ id: "B", brief: "Next", after: ["A"] }] : []),
+    ]),
+  );
+  f.git("commit", "-qam", "queue");
+  const { base, revision, commit } =
+    mode === "dropped-deletion"
+      ? await makeDroppedDeletionMerge(f)
+      : await makeFixtureMerge(f, mode);
+  f.git("push", "origin", "main");
+  f.git("reset", "--hard", revision);
+  if (mode === "ignored-file")
+    await Bun.write(join(f.root, "local.txt"), "private\n");
+  return { base, revision, commit };
+}
+
+async function makeDroppedDeletionMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+) {
+  await Bun.write(join(f.root, "old.txt"), "keep or delete\n");
+  f.git("add", "old.txt");
+  f.git("commit", "-qm", "add path to delete");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("push", "-u", "origin", "main");
+  f.git("checkout", "-qb", "release");
+  f.git("rm", "old.txt");
+  f.git("commit", "-qm", "delete candidate path");
+  const revision = f.git("rev-parse", "HEAD");
+  f.git("checkout", "-q", "main");
+  f.git("mv", "old.txt", "kept.txt");
+  f.git("commit", "-qm", "rename upstream");
+  f.git(
+    "merge",
+    "--no-ff",
+    "-qm",
+    "keep renamed path",
+    "-s",
+    "ours",
+    "release",
+  );
+  return { base, revision, commit: f.git("rev-parse", "HEAD") };
+}
+
+async function makeFixtureMerge(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  mode: string,
+) {
+  const relocated = mode === "relocated-change";
+  const resultPath = join(f.root, "result.txt");
+  if (relocated) {
+    await Bun.write(resultPath, "first\nsecond\nthird\n");
+    f.git("add", "result.txt");
+    f.git("commit", "-qm", "add guard sites");
+  }
+  const base = f.git("rev-parse", "HEAD");
+  f.git("push", "-u", "origin", "main");
+  f.git("checkout", "-qb", "release");
+  if (mode === "ignored-file") {
+    await Bun.write(join(f.root, ".gitignore"), "local.txt\n");
+    f.git("add", ".gitignore");
+  }
+  await Bun.write(
+    resultPath,
+    relocated ? "first\nguard\nsecond\nthird\n" : "published\n",
+  );
+  f.git("add", "result.txt");
+  f.git("commit", "-qm", "candidate");
+  const revision = f.git("rev-parse", "HEAD");
+  if (mode === "late-publication") f.git("push", "origin", "release");
+  f.git("checkout", "-q", "main");
+  if (mode === "ignored-file") {
+    await Bun.write(join(f.root, "local.txt"), "upstream\n");
+    f.git("add", "-f", "local.txt");
+    f.git("commit", "-qm", "track local path");
+  }
+  f.git(
+    "merge",
+    "--no-ff",
+    "-qm",
+    "merge PR",
+    ...(["discarded-change", "relocated-change"].includes(mode)
+      ? ["-s", "ours"]
+      : []),
+    "release",
+  );
+  if (relocated) {
+    await Bun.write(resultPath, "first\nsecond\nguard\nthird\n");
+    f.git("commit", "--amend", "--no-edit", "-a");
+  }
+  const commit = f.git("rev-parse", "HEAD");
+  if (mode === "shadowed-upstream") {
+    f.git("revert", "-m", "1", "--no-edit", commit);
+    f.git("tag", "origin/main", commit);
+  }
+  return { base, revision, commit };
+}
+
+async function mainMergeFixture(mode: string) {
+  const f = await preparationFixture(() => "");
+  const { base, revision, commit } = await prepareMainMerge(f, mode);
+  const late = mode === "late-publication";
+  const owner = "T-owner" as const;
+  const repository = "fixture/disposable";
+  const engine = f.factory();
+  const storage = openPersistence(engine.directory, []);
+  storage.commit(
+    {
+      enabled: true,
+      owner,
+      runs: {
+        A: {
+          kind: "done",
+          revision,
+          attempt: 1,
+          acceptedBase: base,
+          thread: "T-first",
+          insight: "First verified",
+        },
+      },
+      ...(!late && {
+        publications: {
+          A: {
+            repository,
+            branch: "release",
+            revision,
+            attempt: 1,
+            worker: "T-first",
+            coordinator: owner,
+            ci: { available: false, coverage: { status: "absent" } },
+            review: {
+              pr: 7,
+              available: false,
+              coverage: { status: "absent" },
+            },
+          },
+        },
+      }),
+    },
+    "A",
+    "fixture",
+    "accepted and published",
+  );
+  storage.close();
+  let merged = false;
+  let green = true;
+  f.host.readPullRequest = () => ({
+    state: merged ? "MERGED" : "OPEN",
+    head: revision,
+    base: "main",
+    merge: merged ? commit : null,
+    checks: [
+      {
+        __typename: "StatusContext",
+        context: "quality",
+        state: green ? "SUCCESS" : "FAILURE",
+      },
+    ],
+  });
+  f.host.remoteMonitoring = {
+    repository,
+    async ci() {
+      return quality(revision, "passed");
+    },
+    async review() {
+      return { revision, finding: null };
+    },
+    async subscription() {
+      return "fixture-watch";
+    },
+    async subscribe() {
+      throw new Error("Unexpected subscription");
+    },
+  };
+  let creates = 0;
+  f.host.create = async () => {
+    creates++;
+    return "T-second";
+  };
+  f.host.send = async () => {};
+  return {
+    f,
+    engine,
+    late,
+    owner,
+    revision,
+    base,
+    commit,
+    get creates() {
+      return creates;
+    },
+    setMerged(value: boolean) {
+      merged = value;
+    },
+    setGreen(value: boolean) {
+      green = value;
+    },
+  };
+}
+
+test.each([
+  "fast-forward",
+  "restart",
+  "ignored-file",
+  "discarded-change",
+  "shadowed-upstream",
+  "late-publication",
+])(
+  "watchdog records a verified main merge and dispatches once (%s)",
+  async (mode) => {
+    const fixture = await mainMergeFixture(mode);
+    const { f, engine, late, owner, revision, base, commit } = fixture;
+    if (late) {
+      const { tools, schedules } = watchdogFixture();
+      await engine.tick("reconcile", owner, undefined, undefined, tools);
+      expect(schedules.size).toBe(0);
+      const request = { ticket: "A", branch: "release", revision, pr: 7 };
+      await engine.recordPublication(request, owner, tools);
+      await engine.recordPublication(request, owner, tools);
+      expect(schedules.size).toBe(1);
+      return;
+    }
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    fixture.setMerged(true);
+    fixture.setGreen(false);
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+    expect(f.git("rev-parse", "HEAD")).toBe(revision);
+    fixture.setGreen(true);
+    if (
+      ["discarded-change", "ignored-file", "shadowed-upstream"].includes(mode)
+    ) {
+      await engine.tick("reconcile");
+      expect(f.git("rev-parse", "HEAD")).toBe(revision);
+      expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty(
+        "merge",
+      );
+      expect(fixture.creates).toBe(0);
+      if (mode === "ignored-file")
+        expect(await Bun.file(join(f.root, "local.txt")).text()).toBe(
+          "private\n",
+        );
+      return;
+    }
+    if (mode === "restart") {
+      // An already-integrated merge can be recorded while a local edit holds dispatch.
+      f.git("merge", "--ff-only", "origin/main");
+      const edit = join(f.root, "operator-edit");
+      await Bun.write(edit, "leave intact\n");
+      expect(await engine.tick("reconcile").catch(String)).toContain(
+        "Commit existing changes before dispatch",
+      );
+      expect(fixture.creates).toBe(0);
+      expect(await Bun.file(edit).text()).toBe("leave intact\n");
+      await rm(edit);
+    } else {
+      await engine.tick("reconcile");
+      expect(f.git("rev-parse", "HEAD")).toBe(commit);
+    }
+    expect(factoryStatus(engine.directory).runs.A).toMatchObject({
+      merge: { pr: 7, commit },
+    });
+    const restarted = f.factory();
+    if (mode === "restart") {
+      f.git("reset", "--hard", base);
+      expect((await restarted.tick("reconcile")).runs.B).toBeUndefined();
+      f.git("merge", "--ff-only", commit);
+      f.git("revert", "-m", "1", "--no-edit", commit);
+      expect((await restarted.tick("reconcile")).runs.B).toBeUndefined();
+      f.git("reset", "--hard", commit);
+    }
+    await restarted.tick("reconcile");
+    await restarted.tick("reconcile");
+    expect(factoryStatus(engine.directory).runs.B).toMatchObject({
+      thread: "T-second",
+      base: commit,
+    });
+    expect(fixture.creates).toBe(1);
+    expect(
+      factoryEvents(engine.directory)?.filter(
+        ({ action }) => action === "merge-recorded",
+      ),
+    ).toHaveLength(1);
+  },
+  15_000,
+);
+
+test.each(["discarded-change", "relocated-change", "dropped-deletion"])(
+  "owner cannot record a merge that discarded the accepted paths (%s)",
+  async (mode) => {
+    const fixture = await mainMergeFixture(mode);
+    const { f, engine, owner, commit } = fixture;
+    fixture.setMerged(true);
+    f.git("reset", "--hard", commit);
+    await rejects(
+      engine.recordMerge({ ticket: "A", pr: 7, commit }, owner),
+      /does not retain the accepted paths/,
+    );
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+    expect((await engine.tick("reconcile")).runs.B).toBeUndefined();
+    expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+  },
+);
+
+test("an unchanged ignored-file collision writes no monitoring event", async () => {
+  const fixture = await mainMergeFixture("ignored-file");
+  const { engine, owner } = fixture;
+  const { tools } = watchdogFixture();
+  fixture.setMerged(true);
+  await engine.tick("reconcile", owner, undefined, undefined, tools);
+  const before = factoryEvents(engine.directory);
+  await engine.tick("reconcile", owner, undefined, undefined, tools);
+  expect(factoryEvents(engine.directory)).toEqual(before);
+  expect(factoryStatus(engine.directory).runs.A).not.toHaveProperty("merge");
+});
+
 test("a confirmed push survives an ambiguous monitoring registration and restart", async () => {
   const f = await preparationFixture(() => "");
   const remote = join(f.root, ".git", "disposable.git");
@@ -1361,6 +1688,16 @@ test.each(["prepared", "no watch", "ended watch"])(
     const recorded = await engine.recordMerge(input, "T-new");
     expect(recorded.runs.A).toMatchObject({
       merge: { pr: 7, commit, evidence: { monitoredRepository: repository } },
+    });
+    expect(factoryStatus(engine.directory)).toMatchObject({
+      publications: {
+        A: {
+          ci: {
+            available: true,
+            checks: [{ attempt: ciAttempt, status: "passed" }],
+          },
+        },
+      },
     });
     await expectRecoveredPreparedPR(scenario, f.root, repository, revision);
     const moved = await engine.handoff(
@@ -2802,6 +3139,7 @@ async function repeatedPatchRangeFixture() {
 
 async function acceptedRangeFixture(landing: string) {
   if (landing.startsWith("repeated-")) return repeatedPatchRangeFixture();
+  if (landing === "squashed") return squashDeletionRangeFixture();
   const f = await preparationFixture(() => "");
   const base = f.git("rev-parse", "HEAD");
   f.git("worktree", "add", "--detach", f.worktree, base);
@@ -2827,6 +3165,50 @@ async function acceptedRangeFixture(landing: string) {
   return { f, base, commits, revision: workerGit("rev-parse", "HEAD") };
 }
 
+async function squashDeletionRangeFixture() {
+  const f = await preparationFixture(() => "");
+  await writeFile(join(f.root, "old.txt"), "delete this\n");
+  f.git("add", "old.txt");
+  f.git("commit", "-qm", "add path to accepted base");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("worktree", "add", "--detach", f.worktree, base);
+  f.git("-C", f.worktree, "rm", "old.txt");
+  f.git("-C", f.worktree, "commit", "-qm", "delete old path");
+  await writeFile(join(f.worktree, "second"), "add another change\n");
+  f.git("-C", f.worktree, "add", "second");
+  f.git("-C", f.worktree, "commit", "-qm", "add second change");
+  return {
+    f,
+    base,
+    commits: [],
+    revision: f.git("-C", f.worktree, "rev-parse", "HEAD"),
+  };
+}
+
+async function landRangeOnAdvancedTarget(
+  f: Awaited<ReturnType<typeof preparationFixture>>,
+  commits: string[],
+  landing: string,
+) {
+  await writeFile(join(f.root, "unrelated"), "upstream change\n");
+  f.git("add", "unrelated");
+  f.git("commit", "-qm", "advance target");
+  if (landing === "altered") {
+    f.git("cherry-pick", commits[0]!);
+    await writeFile(join(f.root, "second"), "altered change\n");
+    f.git("add", "second");
+    f.git("commit", "-qm", "altered second candidate");
+  } else if (landing.startsWith("empty-") || landing === "no-change") {
+    f.git("commit", "--allow-empty", "-qm", "empty landing");
+  } else {
+    const picks = landing.endsWith("partial") ? commits.slice(0, 1) : commits;
+    for (const pick of picks) {
+      f.git("cherry-pick", pick);
+      expect(f.git("rev-parse", "HEAD")).not.toBe(pick);
+    }
+  }
+}
+
 test.each(
   ["record-landing", "record-merge"].flatMap((action) =>
     [
@@ -2847,25 +3229,11 @@ test.each(
   "$action proves $landing landing without side effects",
   async ({ action, landing }) => {
     const { f, base, commits, revision } = await acceptedRangeFixture(landing);
-    await writeFile(join(f.root, "unrelated"), "upstream change\n");
-    f.git("add", "unrelated");
-    f.git("commit", "-qm", "advance target");
     if (landing === "squashed") {
       f.git("merge", "--squash", revision);
       f.git("commit", "-qm", "squashed candidate");
-    } else if (landing === "altered") {
-      f.git("cherry-pick", commits[0]!);
-      await writeFile(join(f.root, "second"), "altered change\n");
-      f.git("add", "second");
-      f.git("commit", "-qm", "altered second candidate");
-    } else if (landing.startsWith("empty-") || landing === "no-change") {
-      f.git("commit", "--allow-empty", "-qm", "empty landing");
     } else {
-      const picks = landing.endsWith("partial") ? commits.slice(0, 1) : commits;
-      for (const pick of picks) {
-        f.git("cherry-pick", pick);
-        expect(f.git("rev-parse", "HEAD")).not.toBe(pick);
-      }
+      await landRangeOnAdvancedTarget(f, commits, landing);
     }
     const commit = f.git("rev-parse", "HEAD");
     const branch = f.git("branch", "--show-current");
@@ -2873,7 +3241,16 @@ test.each(
     f.git("update-ref", `refs/remotes/origin/${branch}`, commit);
     f.git("branch", `--set-upstream-to=origin/${branch}`, branch);
     const engine = f.factory();
-    const storage = openPersistence(engine.directory, []);
+    const storage = openPersistence(
+      engine.directory,
+      ["held", "next", "alphabetical-first"].map((id) => ({
+        id,
+        brief: "Planned follow-up",
+        outcome: "Complete the follow-up",
+        intake: "planned",
+        after: id === "held" ? ["A", "missing"] : ["A"],
+      })),
+    );
     storage.commit(
       {
         enabled: false,
@@ -2951,6 +3328,7 @@ test.each(
     ) {
       expect(await record()).toMatchObject({
         enabled: false,
+        nextTicket: { id: "next", action: "admit" },
         runs: {
           A: {
             kind: "done",
@@ -2966,7 +3344,9 @@ test.each(
         actor: null,
         status: "accepted",
       });
-      await record();
+      expect(await record()).toMatchObject({
+        nextTicket: { id: "next", action: "admit" },
+      });
       expect(await readFile(path)).toEqual(after);
       expect(
         factoryEvents(engine.directory)?.filter(

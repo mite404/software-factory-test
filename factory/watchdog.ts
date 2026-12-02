@@ -30,6 +30,17 @@ function wantsClock(state: State, queue: Task[], automations: Automations) {
       Object.values(state.runs).some(
         (run) => run.kind === "done" && !fullyVerified(run),
       ) ||
+      Object.entries(state.publications ?? {}).some(([ticket, publication]) => {
+        const run = state.runs[ticket];
+        return (
+          !publication.pending &&
+          !!publication.review &&
+          run?.kind === "done" &&
+          !run.merge &&
+          run.revision === publication.revision &&
+          run.attempt === publication.attempt
+        );
+      }) ||
       queue.some(
         (task) =>
           (task.intake !== "planned" || Object.hasOwn(state.runs, task.id)) &&

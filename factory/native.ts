@@ -1007,6 +1007,13 @@ function git(root: string, ...args: string[]) {
   }).trim();
 }
 
+function containsCommit(root: string, commit: string, base: string) {
+  return (
+    spawnSync("git", ["-C", root, "merge-base", "--is-ancestor", commit, base])
+      .status === 0
+  );
+}
+
 async function worktreeFingerprint(worktree: string) {
   try {
     if (git(worktree, "rev-parse", "--show-toplevel") !== worktree) return;
@@ -1355,20 +1362,26 @@ function verifyMerge(
       .filter(Boolean)
       .map((revision) => {
         const patch = diff("show", "--format=", revision, "--");
-        return patchID(root, patch, mapping);
+        return { revision, id: patchID(root, patch, mapping) };
       });
-  const landed = Map.groupBy(patches(commit).filter(Boolean), (patch) => patch);
+  const landed = Map.groupBy(
+    patches(commit).filter(({ id }) => id),
+    ({ id }) => id,
+  );
   if (!landed.has(accepted)) {
     const required = patches(run.revision, renames);
     if (
       required.length === 0 ||
-      !required.every((patch) => landed.get(patch)?.pop())
+      !required.every(({ id }) => landed.get(id)?.pop())
     )
       throw new Error("Merge commit does not contain the accepted change");
   }
-  return new Date(
-    git(root, "show", "-s", "--format=%cI", commit),
-  ).toISOString();
+  return {
+    at: new Date(git(root, "show", "-s", "--format=%cI", commit)).toISOString(),
+    combinedAtTip:
+      landed.get(accepted)?.some(({ revision }) => revision === commit) ===
+      true,
+  };
 }
 
 function requireWorktree(root: string, worktree: string) {
@@ -2023,6 +2036,43 @@ function canRecordMerge(
 function publicationForTicket(state: State, ticket: string) {
   const rows = state.publications;
   return rows && Object.hasOwn(rows, ticket) ? rows[ticket] : undefined;
+}
+
+function prerequisitesVerified(
+  state: State,
+  task: Task,
+  freshlyVerified: (
+    publication: Publication,
+    run: Run | undefined,
+  ) => boolean = () => false,
+  mergeInBase: (
+    run: LandedRun,
+    merge: NonNullable<LandedRun["merge"]>,
+  ) => boolean = () => true,
+) {
+  return task.after.every((id) => {
+    const run = state.runs[id];
+    const publication = publicationForTicket(state, id);
+    if (run?.kind !== "done" || !fullyVerified(run, publication)) return false;
+    if (run.merge) return mergeInBase(run, run.merge);
+    return !publication || freshlyVerified(publication, run);
+  });
+}
+
+function mergeReceipt({ state, tickets }: ReturnType<typeof openPersistence>) {
+  const next = tickets.find(
+    (task) =>
+      !Object.hasOwn(state.runs, task.id) && prerequisitesVerified(state, task),
+  );
+  return {
+    ...state,
+    nextTicket: next
+      ? {
+          id: next.id,
+          action: next.intake === "planned" ? "admit" : "reconcile",
+        }
+      : null,
+  };
 }
 
 function shellArgument(value: string) {
@@ -2738,7 +2788,7 @@ function verifiedLanding(
     workerModel: checkpoint.workerModel,
     insight: evidence.decision,
   };
-  const at = verifyMerge(root, done, evidence.commit, evidence.renames);
+  const { at } = verifyMerge(root, done, evidence.commit, evidence.renames);
   try {
     git(root, "merge-base", "--is-ancestor", evidence.commit, "HEAD");
   } catch {
@@ -3804,7 +3854,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           );
         const task = queue.find((task) => task.id === creation.ticket);
         if (!task) throw new Error("Unknown native ticket");
-        if (creation.role === "worker" && !dispatchEligible(task))
+        if (
+          creation.role === "worker" &&
+          !dispatchEligible(task, () => git(root, "rev-parse", "HEAD"))
+        )
           throw new Error(
             "Native worker dispatch is held; inspect admission and lane state",
           );
@@ -4373,6 +4426,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           recordFullGate(ticket, run.fullGate);
         }
       }
+      const mainUpstream = tracksMonitoredMain(state);
+      async function advancePublishedMain() {
+        if (!mainUpstream || action !== "reconcile" || creation) return false;
+        if (!state.owner || !mergeWake(state, owner)) return false;
+        return reconcileMainMerges(persistence!, state.owner);
+      }
       const remoteEvidenceRefreshed = await observePublications();
       requireCreation();
       if (!state.enabled || !config.execute || !state.owner) return state;
@@ -4439,7 +4498,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           commit(task.id, "create-retried", decision);
           return state;
         }
-        if (run.kind === "creating") requirePrerequisites(task);
+        if (run.kind === "creating") requirePrerequisites(task, run.base);
         const create =
           run.kind === "creating"
             ? () => createWorker(task, run.base, run.worktree)
@@ -5818,36 +5877,41 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         return laneField(state.runs[task.id] ?? taskLane(task));
       }
 
-      function prerequisitesVerified(task: Task) {
-        return task.after.every((id) => {
-          const run = state.runs[id];
-          const publication = publicationForTicket(state, id);
-          return (
-            fullyVerified(run, publication) &&
-            (!publication ||
-              (run?.kind === "done" && !!run.merge) ||
-              (remoteEvidenceRefreshed &&
-                publicationMatches(
-                  publication,
-                  run,
-                  state.owner,
-                  host.remoteMonitoring?.repository,
-                )))
-          );
-        });
+      function dispatchPrerequisitesVerified(task: Task, base: () => string) {
+        return prerequisitesVerified(
+          state,
+          task,
+          (publication, run) =>
+            remoteEvidenceRefreshed &&
+            !(mainUpstream && publication.review) &&
+            publicationMatches(
+              publication,
+              run,
+              state.owner,
+              host.remoteMonitoring?.repository,
+            ),
+          (run, merge) => {
+            const pinned = base();
+            return (
+              containsCommit(root, merge.commit, pinned) &&
+              (!merge.retainedPaths ||
+                retainsAcceptedPaths(run, [pinned], merge.commit))
+            );
+          },
+        );
       }
 
-      function requirePrerequisites(task: Task) {
-        if (!prerequisitesVerified(task))
+      function requirePrerequisites(task: Task, base: string) {
+        if (!dispatchPrerequisitesVerified(task, () => base))
           throw new Error("Native worker dispatch is held by prerequisites");
       }
 
-      function dispatchEligible(task: Task) {
+      function dispatchEligible(task: Task, base: () => string) {
         return (
           task.intake !== "planned" &&
           !fullGateBarrier() &&
           !state.runs[task.id] &&
-          prerequisitesVerified(task) &&
+          dispatchPrerequisitesVerified(task, base) &&
           (!task.lane || !!config.lightWorker) &&
           !laneHeld(
             state.runs,
@@ -5860,16 +5924,19 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
 
       async function dispatchNext() {
         if (creation?.role === "reviewer") return state;
+        let pinnedBase: string | undefined;
+        const dispatchBase = () =>
+          (pinnedBase ??= git(root, "rev-parse", "HEAD"));
         const next = queue.find(
           (task) =>
             (!creation || task.id === creation.ticket) &&
-            dispatchEligible(task) &&
+            dispatchEligible(task, dispatchBase) &&
             permitsDiscoveryPath(task, config.scope),
         );
         if (!next || !state.owner) return state;
         if (git(root, "status", "--porcelain"))
           throw new Error("Commit existing changes before dispatch");
-        const base = git(root, "rev-parse", "HEAD");
+        const base = dispatchBase();
         const missing = missingBriefFacts(
           next,
           factoryDefinition(directory),
@@ -5954,7 +6021,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           const run = state.runs[task.id];
           if (
             !admitsRun(run, "retry-setup") ||
-            !prerequisitesVerified(task) ||
             laneHeld(state.runs, runLane(run), "retry-setup", twoLanes, task.id)
           )
             continue;
@@ -5966,6 +6032,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           if (git(root, "status", "--porcelain"))
             throw new Error("Commit existing changes before retrying setup");
           const base = git(root, "rev-parse", "HEAD");
+          if (!dispatchPrerequisitesVerified(task, () => base)) continue;
           if (base !== run.base && existsSync(run.worktree)) {
             requireWorktree(root, run.worktree);
             if (git(run.worktree, "status", "--porcelain"))
@@ -6007,7 +6074,12 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           (await routeRemoteFailure())
         )
           return;
-        if (!(await settleRuns())) await dispatchNext();
+        if (!(await settleRuns())) await dispatchAfterMerges();
+      }
+
+      async function dispatchAfterMerges() {
+        // Reload queue and definition inputs on the next tick after a fast-forward.
+        if (!(await advancePublishedMain())) await dispatchNext();
       }
 
       async function routeRemoteFailure() {
@@ -7280,6 +7352,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             next.pending = input.expectPr || input.pr ? "pr" : "push";
           }
           savePublication(storage, input.ticket, next);
+          const connected = currentTools(tools);
+          if (
+            connected &&
+            storage.state.enabled &&
+            !next.pending &&
+            next.review
+          )
+            await moveWatchdog(storage, owner, connected);
           if (!next.pending)
             await reconcilePublications(storage, owner, tools, input.ticket);
           return storage.state;
@@ -7327,12 +7407,11 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     input: ReturnType<typeof parseMergeRequest>,
     decision: string | undefined,
     storage: ReturnType<typeof openPersistence>,
+    pull = readPublishedPR(input.pr),
   ) {
-    if (!host.readPullRequest)
-      throw new Error("No GitHub pull request reader configured");
-    const pull = host.readPullRequest(input.pr);
     const parentCount = mergeParents(root, input.commit, pull);
-    if (!binding) return mergeEvidence(pull, parentCount, decision);
+    if (!binding)
+      return { evidence: mergeEvidence(pull, parentCount, decision) };
     const { monitoring, publication } = binding;
     if (pull.head !== publication.revision)
       throw new Error(
@@ -7355,8 +7434,16 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       throw new Error(
         "Monitored merge requires green checks from the same CI attempts after review",
       );
-    publication.ci = current;
-    return { ...evidence, monitoredRepository: monitoring.repository };
+    return {
+      evidence: { ...evidence, monitoredRepository: monitoring.repository },
+      terminal: { publication, ci: current },
+    };
+  }
+
+  function readPublishedPR(pr: number) {
+    if (!host.readPullRequest)
+      throw new Error("No GitHub pull request reader configured");
+    return host.readPullRequest(pr);
   }
 
   async function saveTerminalCI(
@@ -7368,10 +7455,13 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     storage: ReturnType<typeof openPersistence>,
   ) {
     const ci = await terminalPublicationCI(monitoring, publication);
-    // Keep newer attempts even if this merge is refused or the review read fails.
-    const unverified = { ...ci, available: false };
-    if (!isDeepStrictEqual(unverified, publication.ci)) {
-      publication.ci = unverified;
+    // Save changed evidence without invalidating an identical ordinary CI observation.
+    const observed = {
+      ...ci,
+      available: ci.available && publication.ci.available,
+    };
+    if (!isDeepStrictEqual(observed, publication.ci)) {
+      publication.ci = { ...ci, available: false };
       storage.commit(
         storage.state,
         ticket,
@@ -7395,8 +7485,316 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     return review?.revision === publication.revision && review.finding === null;
   }
 
-  /** Record an owner's verified merge without lifecycle or watchdog effects. @throws On invalid evidence, conflicts, or failed I/O. */
-  function recordMerge(request: unknown, owner?: ThreadID): Promise<State> {
+  function tracksMonitoredMain(state: State) {
+    return (
+      !!host.remoteMonitoring &&
+      !!state.publications &&
+      spawnSync(
+        "git",
+        ["-C", root, "rev-parse", "--symbolic-full-name", "@{upstream}"],
+        { encoding: "utf8" },
+      ).stdout?.trim() === "refs/remotes/origin/main"
+    );
+  }
+
+  function mergeWake(state: State, caller?: ThreadID) {
+    return (
+      !!caller &&
+      (caller === state.owner || caller === state.foreman?.observer?.thread)
+    );
+  }
+
+  function fetchMain() {
+    execFileSync(
+      "git",
+      [
+        "-C",
+        root,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "origin",
+        "refs/heads/main:refs/remotes/origin/main",
+      ],
+      {
+        timeout: 30_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        stdio: "pipe",
+      },
+    );
+  }
+
+  function mainMergeCommit(
+    pull: ReturnType<typeof readPullRequest>,
+    revision: string,
+  ) {
+    if (
+      pull.state === "MERGED" &&
+      pull.base === "main" &&
+      pull.head === revision &&
+      typeof pull.merge === "string" &&
+      /^[a-f0-9]{40}$/.test(pull.merge)
+    )
+      return pull.merge;
+  }
+
+  async function verifiedMainMerge(
+    storage: ReturnType<typeof openPersistence>,
+    ticket: string,
+    run: LandedRun,
+    binding: NonNullable<ReturnType<typeof mergePublication>>,
+    pr: number,
+  ) {
+    try {
+      const pull = readPublishedPR(pr);
+      const commit = mainMergeCommit(pull, binding.publication.revision);
+      if (!commit) return;
+      fetchMain();
+      const before = mainCheckout();
+      const { head, upstream } = before;
+      const { at } = verifyMerge(root, run, commit);
+      const advanced = !containsCommit(root, commit, head);
+      const { evidence, terminal } = await readMergeEvidence(
+        binding,
+        { ticket, pr, commit },
+        undefined,
+        storage,
+        pull,
+      );
+      if (
+        !isDeepStrictEqual(mainCheckout(), before) ||
+        !tracksMonitoredMain(storage.state) ||
+        !matchesDirectMerge(run, `${commit}^1`, [
+          commit,
+          upstream,
+          advanced ? commit : head,
+        ])
+      )
+        return;
+      if (advanced) fastForwardVerifiedMain(commit);
+      return {
+        merge: { pr, commit, at, evidence, retainedPaths: true as const },
+        advanced,
+        terminal,
+      };
+    } catch {
+      // Retry on the next wake without releasing dependents on incomplete proof.
+      return;
+    }
+  }
+
+  function fastForwardVerifiedMain(commit: string) {
+    if (git(root, "status", "--porcelain"))
+      throw new Error("Checkout changed during merge verification");
+    git(
+      root,
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "submodule.recurse=false",
+      "merge",
+      "--ff-only",
+      "--no-autostash",
+      "--no-overwrite-ignore",
+      commit,
+    );
+  }
+
+  function mainCheckout() {
+    return {
+      head: git(root, "rev-parse", "HEAD"),
+      branch: git(root, "symbolic-ref", "HEAD"),
+      upstream: git(root, "rev-parse", "refs/remotes/origin/main"),
+    };
+  }
+
+  function acceptedPaths(run: LandedRun) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    return changedTreePaths(base, run.revision);
+  }
+
+  function changedTreePaths(from: string, to: string, filter = "") {
+    const raw = execFileSync("git", [
+      "-C",
+      root,
+      "diff",
+      "--name-only",
+      "--no-renames",
+      `--diff-filter=${filter}`,
+      "--ignore-submodules=none",
+      "-z",
+      from,
+      to,
+      "--",
+    ]);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(raw)
+      .split("\0")
+      .filter(Boolean);
+  }
+
+  function retainsAcceptedPaths(
+    run: LandedRun,
+    trees: string[],
+    reference = run.revision,
+  ) {
+    const paths = acceptedPaths(run);
+    if (paths.length === 0) return true;
+    // Ambiguous edits to accepted paths require explicit owner reconciliation.
+    return new Set(trees)
+      .values()
+      .every(
+        (tree) =>
+          spawnSync("git", [
+            "-C",
+            root,
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            reference,
+            tree,
+            "--",
+            ...paths,
+          ]).status === 0,
+      );
+  }
+
+  function deletionsHavePreimage(run: LandedRun, before: string) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const deleted = changedTreePaths(base, run.revision, "D");
+    if (deleted.length === 0) return true;
+    const missing = new Set(changedTreePaths(base, before, "D"));
+    return deleted.every((path) => !missing.has(path));
+  }
+
+  function matchesDirectMerge(run: LandedRun, before: string, trees: string[]) {
+    return (
+      deletionsHavePreimage(run, before) && retainsAcceptedPaths(run, trees)
+    );
+  }
+
+  function mergePreimage(
+    run: LandedRun,
+    commit: string,
+    combinedAtTip: boolean,
+  ) {
+    const parents = git(root, "show", "-s", "--format=%P", commit).split(" ");
+    if (parents.length > 1 || combinedAtTip) return `${commit}^1`;
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const count = git(
+      root,
+      "rev-list",
+      "--count",
+      "--first-parent",
+      `${base}..${run.revision}`,
+    );
+    return `${commit}~${count}`;
+  }
+
+  function requireMergeTree(
+    run: LandedRun,
+    commit: string,
+    combinedAtTip: boolean,
+  ) {
+    const base = run.acceptedBase ?? run.review?.base ?? `${run.revision}^`;
+    const before = mergePreimage(run, commit, combinedAtTip);
+    if (matchesDirectMerge(run, before, [commit])) return;
+    try {
+      if (
+        git(root, "merge-base", "--all", before, run.revision) ===
+        git(root, "rev-parse", base)
+      ) {
+        const expected = git(
+          root,
+          "merge-tree",
+          "--write-tree",
+          "--no-messages",
+          before,
+          run.revision,
+        );
+        if (matchesExpectedMerge(run, before, expected, commit)) return;
+      }
+    } catch {
+      // A conflict or unavailable preimage is not proof of the intended change.
+    }
+    throw new Error("Merge does not retain the accepted paths");
+  }
+
+  function matchesExpectedMerge(
+    run: LandedRun,
+    before: string,
+    expected: string,
+    commit: string,
+  ) {
+    // Inferred renames need explicit owner mappings; dispatch only checks accepted paths.
+    return (
+      isDeepStrictEqual(
+        new Set(changedTreePaths(before, expected)),
+        new Set(acceptedPaths(run)),
+      ) && retainsAcceptedPaths(run, [commit], expected)
+    );
+  }
+
+  async function reconcileMainMerges(
+    storage: ReturnType<typeof openPersistence>,
+    owner: ThreadID,
+  ) {
+    const state = storage.state;
+    const monitoring = host.remoteMonitoring;
+    if (!monitoring) return false;
+    for (const [ticket, publication] of Object.entries(
+      state.publications ?? {},
+    )) {
+      const run = state.runs[ticket];
+      const pr = confirmedPublicationPR(publication);
+      if (
+        !pr ||
+        !publicationMatches(publication, run, owner, monitoring.repository) ||
+        !fullyVerified(run)
+      )
+        continue;
+      const verified = await verifiedMainMerge(
+        storage,
+        ticket,
+        run,
+        { publication, monitoring },
+        pr,
+      );
+      if (!verified) continue;
+      const { merge, advanced, terminal } = verified;
+      saveVerifiedMerge(storage, ticket, run, merge, merge.commit, terminal);
+      if (advanced) return true;
+    }
+    return false;
+  }
+
+  function confirmedPublicationPR(publication: Publication) {
+    return publication.pending ? undefined : publication.review?.pr;
+  }
+
+  function saveVerifiedMerge(
+    storage: ReturnType<typeof openPersistence>,
+    ticket: string,
+    run: Extract<Run, { kind: "done" }>,
+    merge: NonNullable<typeof run.merge>,
+    detail: string,
+    terminal?: { publication: Publication; ci: Publication["ci"] },
+  ) {
+    if (terminal) {
+      terminal.publication.ci = terminal.ci;
+      confirmMergedPublication(terminal.publication, merge.pr);
+    }
+    run.merge = merge;
+    storage.commit(storage.state, ticket, "merge-recorded", detail);
+  }
+
+  /** Record an owner's verified merge and report the next saved ticket without dispatch.
+   * @throws On invalid evidence, conflicts, or failed I/O. */
+  function recordMerge(request: unknown, owner?: ThreadID) {
     const result = pending
       .catch(() => {})
       .then(() =>
@@ -7414,30 +7812,56 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
               "Merge recording requires a done ticket with full verification",
             );
           if (run.merge) {
-            if (
-              !sameMerge(run.merge, { pr, commit, decision }) ||
-              (persistence.lastEvent(ticket, "merge-recorded") ??
-                run.merge.commit) !== detail
-            )
-              throw new Error("Conflicting merge record");
-            return state;
+            requireSameMerge(
+              persistence,
+              run.merge,
+              { ticket, pr, commit, decision },
+              detail,
+            );
+            return mergeReceipt(persistence);
           }
           const binding = mergePublication(state, ticket, pr, owner);
-          const at = verifyMerge(root, run, commit, renames);
-          const evidence = await readMergeEvidence(
+          const { at, combinedAtTip } = verifyMerge(root, run, commit, renames);
+          if (!renames) requireMergeTree(run, commit, combinedAtTip);
+          const { evidence, terminal } = await readMergeEvidence(
             binding,
             input,
             decision,
             persistence,
           );
-          if (binding) confirmMergedPublication(binding.publication, pr);
-          run.merge = { pr, commit, at, evidence };
-          persistence.commit(state, ticket, "merge-recorded", detail);
-          return state;
+          saveVerifiedMerge(
+            persistence,
+            ticket,
+            run,
+            {
+              pr,
+              commit,
+              at,
+              evidence,
+              ...(!renames && { retainedPaths: true }),
+            },
+            detail,
+            terminal,
+          );
+          return mergeReceipt(persistence);
         }),
       );
     pending = result;
     return result;
+  }
+
+  function requireSameMerge(
+    persistence: ReturnType<typeof openPersistence>,
+    saved: NonNullable<LandedRun["merge"]>,
+    request: { ticket: string; pr: number; commit: string; decision?: string },
+    detail: string,
+  ) {
+    if (
+      !sameMerge(saved, request) ||
+      (persistence.lastEvent(request.ticket, "merge-recorded") ??
+        saved.commit) !== detail
+    )
+      throw new Error("Conflicting merge record");
   }
 
   function confirmMergedPublication(publication: Publication, pr: number) {
@@ -7449,8 +7873,9 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
     };
   }
 
-  /** Record an owner's externally landed candidate without dispatch or watchdog effects. @throws On stale incidents, invalid proof, conflicts, or failed I/O. */
-  function recordLanding(request: unknown, owner?: ThreadID): Promise<State> {
+  /** Record an owner's externally landed candidate and report the next saved ticket without dispatch.
+   * @throws On stale incidents, invalid proof, conflicts, or failed I/O. */
+  function recordLanding(request: unknown, owner?: ThreadID) {
     const result = pending
       .catch(() => {})
       .then(() =>
@@ -7473,7 +7898,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           if (run?.kind === "done") {
             if (persistence.lastEvent(ticket, "landed-outside") !== detail)
               throw new Error("Conflicting landing record");
-            return state;
+            return mergeReceipt(persistence);
           }
           state.runs[ticket] = verifiedLanding(
             root,
@@ -7483,7 +7908,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             owner,
           );
           persistence.commit(state, ticket, "landed-outside", detail);
-          return state;
+          return mergeReceipt(persistence);
         }),
       );
     pending = result;
