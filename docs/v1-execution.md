@@ -24,7 +24,7 @@ prerequisites, not permission to dispatch every draft against today's base.
 | [noninteractive-launcher-ticket1](feats/done/noninteractive-launcher-ticket1.md)         | Setup and gates ignore shell startup files                | worktree-setup-ticket1                                                   | F03                                       |
 | [repair-escalation-ticket1](feats/done/repair-escalation-ticket1.md)                     | Escalated repairs resume on the same worker               | None                                                                     | F03                                       |
 | [ticket-step-labels-ticket1](feats/done/ticket-step-labels-ticket1.md)                   | Dashboard shows ticket steps and target branch            | noninteractive-launcher-ticket1                                          | F07                                       |
-| [foreman-watchdog-ticket1](feats/foreman-watchdog/foreman-watchdog-ticket1.md)           | Durable Foreman wake-up and incident identity             | v1-ticket2                                                               | F03, owner-approved supervision           |
+| [foreman-watchdog-ticket1](feats/done/foreman-watchdog-ticket1.md)                       | Durable Foreman wake-up and incident identity             | v1-ticket2                                                               | F03, owner-approved supervision           |
 | [foreman-watchdog-ticket2](feats/done/foreman-watchdog-ticket2.md)                       | Progress-based nudges and alert intent                    | foreman-watchdog-ticket1                                                 | F03, owner-approved supervision           |
 | [foreman-watchdog-ticket3](feats/foreman-watchdog/foreman-watchdog-ticket3.md)           | Outside-orb wake-up and alert delivery                    | foreman-watchdog-ticket2                                                 | F03, owner-approved supervision           |
 | [F001-backup-commit-identity](feats/done/F001-backup-commit-identity.md)                 | Backup works under orb commit signing                     | backup-adoption-ticket1                                                  | F05, R13, operator durability priority    |
@@ -56,7 +56,7 @@ prerequisites, not permission to dispatch every draft against today's base.
 | [F033-provider-error-shape](feats/done/F033-provider-error-shape.md)                     | A real provider limit waits instead of stopping           | F006-limit-fallback-setting                                              | F03, operator autonomy priority           |
 | [F035-observer-watchdog-thread](feats/done/F035-observer-watchdog-thread.md) | Routine watchdog checks run in a cheap observer thread    | F014-lifecycle-stages                                                    | F03, operator autonomy priority           |
 | [F037-two-worker-lanes](feats/done/F037-two-worker-lanes.md)                             | Two lanes run two tickets at once                         | F011-step-actor-labels                                                   | R1, R10, operator throughput priority     |
-| [F023-public-stop-reasons](feats/lifecycle-view/F023-public-stop-reasons.md)             | A blocked or rejected ticket says why                     | None                                                                     | F07, operator observability priority      |
+| [F023-public-stop-reasons](feats/done/F023-public-stop-reasons.md)                       | A blocked or rejected ticket says why                     | None                                                                     | F07, operator observability priority      |
 | [F034-reviewer-retry-create](feats/done/F034-reviewer-retry-create.md)             | An interrupted reviewer creation can be retried           | F007-run-transition-table                                                | F03, operator autonomy priority           |
 | [v1-ticket3](feats/v1/v1-ticket3.md)                                                     | Repeat-safe repository services                           | v1-ticket2                                                               | F01, AC13-AC16, AC20                      |
 | [v1-ticket4](feats/done/v1-ticket4.md)                                                     | Durable private evidence records                          | v1-ticket2                                                               | F02, F07, R6-R7                           |
@@ -158,8 +158,9 @@ previous coordinator orb as a checksum-verified Git bundle, merged onto parent m
 and passed the combined gate with 150 tests. foreman-watchdog-ticket1 was then accepted natively at
 attempt two and merged through PR #8; see workflow trial 11. foreman-watchdog-ticket2 was accepted
 at attempt one and merged through PR #12; see workflow trial 12. foreman-watchdog-ticket3 was
-accepted at attempt four and merged through PR #18; see workflow trial 13. Its live proof is still
-pending: a scheduled wake of a sleeping orb and real alert delivery. The plugin tool bridge
+accepted at attempt four and merged through PR #18; see workflow trial 13. The live TEST run proved
+ticket 1's incident wake and ticket 3's operator alert. A factory watchdog wake of a sleeping orb
+is still pending. The plugin tool bridge
 installed and cleared a real schedule; see workflow trial 14. F001-backup-commit-identity was
 accepted at attempt one, merged through PR #20, and proven live. F002-worker-runner-executor was
 accepted at attempt one and merged through PR #23. Its live proof first failed and then passed after
@@ -199,8 +200,8 @@ held by the hourly budget, and finally a prompt that woke the owner on routine p
 Foreman fixed. F017 landed at attempt one: the feed carries the stage only. All are placed. The
 factory can run a main and a light lane at once from merged main. F023 landed at attempt two: the
 first review found a rejection notice without its cause or attempt, a cause kept after delivery,
-and a worded code that worker creation shares. Its live box stays open until the live dashboard
-shows a reason on a real rejection or block. F034 landed at attempt one: an interrupted reviewer
+and a worded code that worker creation shares. The live TEST dashboard later showed the reason
+for a real worktree setup failure. F034 landed at attempt one: an interrupted reviewer
 creation now has a retry-create exit. v1-ticket3 landed at attempt three on the light lane: reviews
 found an installed command that ran the installer's own checkout, a path quoted without shell
 escaping, and a refresh that left the generated dashboard untracked. Its fixture tests cover two
