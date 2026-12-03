@@ -130,5 +130,13 @@ A baseline failure goes back to the Foreman; it does not widen the worker's scop
 - [x] A gate rejection produces one notice that names the gate and the attempt.
 - [x] No notice or card prints "the feed gives no reason".
 - [x] Worker, log and review text never reach the feed.
-- [ ] The live dashboard shows a reason on a real rejection or block.
+- [x] The live dashboard shows a reason on a real rejection or block.
 - [x] Full gates, guard and a fresh cold review pass on the accepted revision.
+
+On 2026-12-03 the live dashboard read the paused TEST factory's original SQLite database. The
+`TEST-watchdog-wake` notice and ticket sheet showed “The worktree setup command failed.” The notice
+also showed `retry-setup`. The `/api/status` stop ID matched the persisted `preparation-failed`
+incident `afafd88d-fa7c-486b-a932-97aac547af80` (setup exit 7). This was not a replay.
+See the [verification thread][f023-live].
+
+[f023-live]: https://ampcode.com/threads/T-01a23a57-45ef-772d-a286-3a2ca27f45f9

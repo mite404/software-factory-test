@@ -104,9 +104,19 @@ Run shared preflight in `docs/v1-execution.md`; runtime bridge and sleep checks 
 - [x] Schedule lifecycle is authorized, idempotent and isolated from unrelated automations.
       Install and self-clear were also observed live through the plugin; see workflow trial 14.
 - [ ] Actual scheduled wake restores a paused TEST orb and diagnoses the exact persisted incident.
-- [ ] Durable alerts deliver safely, with ambiguity, caller and platform failure limits explicit.
-      Fixture-proven; no real alert has been delivered through the plugin.
+- [x] Durable alerts deliver safely, with ambiguity, caller and platform failure limits explicit.
 - [x] Full gates, guard and fresh cold review pass; unavailable independent coverage stays pending.
 
 Accepted at attempt four on `250a8ba28e18bc8a15a6034f0046ea4b0cc9ab1d` and merged through PR #18.
 See workflow trial 13.
+
+On 2026-12-03 at 06:01Z the installed watchdog sent alert `b821e95b-75d4-469f-94b7-dd92ffe26b31`
+for incident `afafd88d-fa7c-486b-a932-97aac547af80`. SQLite recorded `sent` and acknowledgement;
+the operator's device screenshot matched the incident. `notify_user` reaches only the thread
+owner, at most ten times per thread per hour. An ambiguous send is recorded as unknown and is
+not retried. A disconnected owner cannot use this route to alert about its own outage.
+
+The orb was awake for that watchdog run. A separate evidence-collection schedule woke it later;
+that run does not count as a factory watchdog wake. See the [live verification][watchdog-test].
+
+[watchdog-test]: https://ampcode.com/threads/T-01a23a57-45ef-772d-a286-3a2ca27f45f9

@@ -8,17 +8,15 @@ status come from the factory database, shown on the dashboard; this file is the 
 User stories are in [stories.md](stories.md), requirements in the [PRD](prd.md), and dependencies
 and admission rules in [v1-execution.md](v1-execution.md).
 
-## Landed with open boxes (6)
+## Landed with open boxes (4)
 
 Merged, but at least one box, usually a live proof, is still open.
 
 | Ticket | Outcome | Done when |
 | --- | --- | --- |
-| [foreman-watchdog-ticket1](feats/foreman-watchdog/foreman-watchdog-ticket1.md) | Durable Foreman wake-up and incident identity | 4/5 |
-| [foreman-watchdog-ticket3](feats/foreman-watchdog/foreman-watchdog-ticket3.md) | Outside-orb wake-up and alert delivery | 2/4 |
+| [foreman-watchdog-ticket3](feats/foreman-watchdog/foreman-watchdog-ticket3.md) | Outside-orb wake-up and alert delivery | 3/4 |
 | [F003-provider-limit-resume](feats/durability/F003-provider-limit-resume.md) | Same threads resume after a provider limit | 5/6 |
 | [F011-step-actor-labels](feats/lifecycle-view/F011-step-actor-labels.md) | Each step and exit names who performs it | 5/6 |
-| [F023-public-stop-reasons](feats/lifecycle-view/F023-public-stop-reasons.md) | A blocked or rejected ticket says why | 5/6 |
 | [v1-ticket3](feats/v1/v1-ticket3.md) | Repeat-safe repository services | 1/3 |
 
 ## Not started (23)
@@ -59,10 +57,12 @@ Written up but set aside; not dispatched until the operator asks for it.
 | --- | --- | --- |
 | [F036-context-window-reminders](feats/worker-budgets/F036-context-window-reminders.md) | Context-window reminders with an operator-chosen handoff | 0/5 |
 
-## Done (44)
+## Done (46)
 
 | Ticket | Outcome | Done when |
 | --- | --- | --- |
+| [foreman-watchdog-ticket1](feats/done/foreman-watchdog-ticket1.md) | Durable Foreman wake-up and incident identity | 5/5 |
+| [F023-public-stop-reasons](feats/done/F023-public-stop-reasons.md) | A blocked or rejected ticket says why | 6/6 |
 | [foreman-watchdog-ticket2](feats/done/foreman-watchdog-ticket2.md) | Progress-based nudges and alert intent | 4/4 |
 | [F001-backup-commit-identity](feats/done/F001-backup-commit-identity.md) | Backup works under orb commit signing | 5/5 |
 | [F002-worker-runner-executor](feats/done/F002-worker-runner-executor.md) | Workers survive a Foreman CLI restart | 6/6 |
