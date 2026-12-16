@@ -220,6 +220,10 @@
   column-gap: 28px;
   row-gap: 18px;
   padding: 18px 39px 26px;
+  background: linear-gradient(
+    var(--bg),
+    var(--paper-shade) var(--pipeline-height)
+  );
 }
 
 #kit :is([data-device-plate], [data-bar], [data-area="active"]),
