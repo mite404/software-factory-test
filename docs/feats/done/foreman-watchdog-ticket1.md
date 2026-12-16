@@ -93,4 +93,11 @@ have not run for this ticket; inspect prerequisite drift rather than overwriting
 - [x] Same worker, increasing attempts, serialized queue, explicit pause and full gates remain
       intact.
 - [x] Full gates, guard and fresh cold review pass on the accepted revision.
-- [ ] Live wake evidence, labeled TEST, from a real Foreman thread.
+- [x] Live wake evidence, labeled TEST, from a real Foreman thread.
+
+On 2026-12-03 the installed plugin sent a stop notice to the restricted TEST Foreman. The Foreman
+diagnosed incident `afafd88d-fa7c-486b-a932-97aac547af80` for `TEST-watchdog-wake`, attempt 0,
+and named `retry-setup` without acting. SQLite recorded `notice-sent` at 05:31:21Z; the actual
+plugin-origin message arrived at 05:31:29Z. See the [live verification thread][watchdog-test].
+
+[watchdog-test]: https://ampcode.com/threads/T-01a23a57-45ef-772d-a286-3a2ca27f45f9

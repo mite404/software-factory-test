@@ -20,7 +20,7 @@ order. Historical feature tickets retain their original scope; they are not the 
 extra execution or remote permission is granted by the inventory.
 
 Core-first order after accepted backup adoption: definition v1-ticket2, three [Foreman watchdog
-tickets](feats/foreman-watchdog/foreman-watchdog-ticket1.md), then [safe planned
+tickets](feats/done/foreman-watchdog-ticket1.md), then [safe planned
 intake](feats/done/planned-intake-ticket1.md). Evidence, gates, recovery and native
 execution follow; service/frontend acceptance comes afterward. The owner approved this priority and
 the watchdog's owned Amp schedule/user alerts, not unrelated external infrastructure. Full ordering

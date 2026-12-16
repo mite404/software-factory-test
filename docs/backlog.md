@@ -14,8 +14,7 @@ Merged, but at least one box, usually a live proof, is still open.
 
 | Ticket | Outcome | Done when |
 | --- | --- | --- |
-| [foreman-watchdog-ticket1](feats/foreman-watchdog/foreman-watchdog-ticket1.md) | Durable Foreman wake-up and incident identity | 4/5 |
-| [foreman-watchdog-ticket3](feats/foreman-watchdog/foreman-watchdog-ticket3.md) | Outside-orb wake-up and alert delivery | 2/4 |
+| [foreman-watchdog-ticket3](feats/foreman-watchdog/foreman-watchdog-ticket3.md) | Outside-orb wake-up and alert delivery | 3/4 |
 | [F003-provider-limit-resume](feats/durability/F003-provider-limit-resume.md) | Same threads resume after a provider limit | 5/6 |
 | [F011-step-actor-labels](feats/lifecycle-view/F011-step-actor-labels.md) | Each step and exit names who performs it | 5/6 |
 | [F023-public-stop-reasons](feats/lifecycle-view/F023-public-stop-reasons.md) | A blocked or rejected ticket says why | 5/6 |
