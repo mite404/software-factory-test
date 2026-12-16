@@ -66,6 +66,17 @@ Run the common preflight in `docs/v1-execution.md`; no service packaging checks 
 
 ## Done when
 
-- [ ] Two repos run through supervised services without factory source edits or app overwrite.
+- [x] Two repos run through supervised services without factory source edits or app overwrite.
 - [x] Check-only and installation grant no execution, schedule, external ticket, or push permission.
-- [ ] Required gates, browser evidence, and cold review pass.
+- [x] Required gates, browser evidence, and cold review pass.
+
+[PR #83][install-pr] passed its full gate and fresh cold review. On 2026-12-16, setup, check and
+refresh repeated without changing installed bytes in two disposable repos. Amp supervised both
+installed dashboards. The existing app still served its original response and retained its
+service declaration. The dashboard's same-origin status read returned 200; writes to status
+and an unauthenticated automation request returned 405 and 403 respectively, with no state
+change. The operator saw `STALE · EXISTING-APP` in the signed-in portal. Factory execution
+stayed disabled and the test services were stopped. See the [live evidence][install-proof].
+
+[install-pr]: https://github.com/mite404/software-factory-test/pull/83
+[install-proof]: https://ampcode.com/threads/T-01a1ff1b-50f1-7205-a03f-5568866d9e48

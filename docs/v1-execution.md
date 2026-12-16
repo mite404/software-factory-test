@@ -58,7 +58,7 @@ prerequisites, not permission to dispatch every draft against today's base.
 | [F037-two-worker-lanes](feats/done/F037-two-worker-lanes.md)                             | Two lanes run two tickets at once                         | F011-step-actor-labels                                                   | R1, R10, operator throughput priority     |
 | [F023-public-stop-reasons](feats/done/F023-public-stop-reasons.md)                       | A blocked or rejected ticket says why                     | None                                                                     | F07, operator observability priority      |
 | [F034-reviewer-retry-create](feats/done/F034-reviewer-retry-create.md)             | An interrupted reviewer creation can be retried           | F007-run-transition-table                                                | F03, operator autonomy priority           |
-| [v1-ticket3](feats/v1/v1-ticket3.md)                                                     | Repeat-safe repository services                           | v1-ticket2                                                               | F01, AC13-AC16, AC20                      |
+| [v1-ticket3](feats/done/v1-ticket3.md)                                                   | Repeat-safe repository services                           | v1-ticket2                                                               | F01, AC13-AC16, AC20                      |
 | [v1-ticket4](feats/done/v1-ticket4.md)                                                     | Durable private evidence records                          | v1-ticket2                                                               | F02, F07, R6-R7                           |
 | [F025-config-directory](feats/done/F025-config-directory.md)                    | Factory settings live in one file per concern             | None                                                                     | F12, operator configuration priority      |
 | [F029-gate-check-files](feats/done/F029-gate-check-files.md)                    | The gate reports every check on its own                   | F025-config-directory                                                    | F03, F12, AC28                            |
@@ -204,8 +204,8 @@ and a worded code that worker creation shares. The live TEST dashboard later sho
 for a real worktree setup failure. F034 landed at attempt one: an interrupted reviewer
 creation now has a retry-create exit. v1-ticket3 landed at attempt three on the light lane: reviews
 found an installed command that ran the installer's own checkout, a path quoted without shell
-escaping, and a refresh that left the generated dashboard untracked. Its fixture tests cover two
-repositories; real supervised services and a rendered portal stay open as live boxes. v1-ticket4
+escaping, and a refresh that left the generated dashboard untracked. The live trial confirmed
+repeat-safe installs in two disposable repos and a signed-in dashboard portal. v1-ticket4
 landed at attempt two: the first review found landing checked evidence still held in memory, a
 report left out of the acceptance check, and gate evidence lost on a rebase after the other lane
 landed. Evidence is now saved where each fact happens and read back before any merge. F025 parked

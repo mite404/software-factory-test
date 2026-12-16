@@ -1304,6 +1304,7 @@ export function mount(stage: SVGElement) {
   frame.append(stage, over);
   const host = document.createElement("div");
   host.id = "kit";
+  host.style.setProperty("--pipeline-height", `calc(var(--u) * ${height})`);
   frame.after(host);
   // An SVG element's box as percentages of the stage, so it holds at any width.
   const spot = (element: Element): CSSProperties => {
