@@ -212,7 +212,17 @@ function schedulePrompt(title: string, root: string, observer: boolean) {
 }
 
 /** Registration could not be confirmed; unlike persistence failures, owner control can continue. */
-export class WatchdogUnavailable extends Error {}
+export class WatchdogUnavailable extends Error {
+  /** @param holdsAlerts Whether operator alerts must wait too. A failed send is never repeated, so
+   * an alert must not be spent on a tool bridge that just failed, or sent by a copied factory.
+   */
+  constructor(
+    message: string,
+    readonly holdsAlerts = false,
+  ) {
+    super(message);
+  }
+}
 
 function scheduleRecord(raw: unknown): Record<string, unknown> | null {
   const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -238,6 +248,7 @@ async function readSchedule(tools: PluginTools, thread?: ThreadID) {
   } catch (error) {
     throw new WatchdogUnavailable(
       `Watchdog inspection failed: ${String(error)}`,
+      true,
     );
   }
 }
@@ -412,6 +423,7 @@ function monitorState(
     save();
     throw new WatchdogUnavailable(
       "Watchdog factory/root fingerprint changed; inspect ownership",
+      true,
     );
   }
   state.monitor ??= { fingerprint, schedule: "checking", notifications: [] };
@@ -757,14 +769,15 @@ function notificationCapacity(
   );
 }
 
-/** Alert intents the connected owner's reconcile would deliver at `at`. A held sending or unknown
- * reservation is never due, and nothing is due while the hourly budget is spent. `due` names the
- * escalation: it includes the latest reservation time, so an alert left over when the budget ran
- * out gets a fresh id once capacity returns.
+/** Alert intents the connected owner's reconcile would try to deliver at `at`, whatever state the
+ * watchdog schedule is in: the operator needs them most when it is broken. A held sending or
+ * unknown reservation is never due, and nothing is due while the hourly budget is spent. `due`
+ * names the escalation: it includes the latest reservation time, so an alert left over when the
+ * budget ran out gets a fresh id once capacity returns.
  */
 export function dueAlerts(state: State, at: number) {
   const monitor = state.monitor;
-  if (!state.enabled || monitor?.schedule !== "installed") return [];
+  if (!state.enabled || !monitor) return [];
   if (!notificationCapacity(monitor, at)) return [];
   const latest = Math.max(0, ...monitor.notifications.map((sent) => sent.at));
   return Object.entries(state.runs).flatMap(([ticket, run]) =>

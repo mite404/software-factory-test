@@ -908,8 +908,11 @@ separate effects. Every create or clear is followed by inspection, even after a 
 If inspection is unavailable, status records `monitor.schedule=unknown`; the next connected
 reconciliation inspects before taking any remote action. `monitor.problem` explains the failure.
 Reconcile, retry-setup, exact-incident resume and pause continue under their normal gates, including
-queued stop-notice delivery, but withhold watchdog nudges, alerts and further schedule effects for
-that turn. A registration failure alone does not pause dispatch. SQLite failures still abort.
+queued stop-notice delivery, but withhold watchdog nudges and further schedule effects for that
+turn. Operator alerts still go out when the schedule is drifted, foreign or unconfirmed. They wait,
+unsent, when the schedule cannot be read, because a failed send is never repeated, and when the root
+or Git fingerprint changed, because a copied factory must not alert.
+A registration failure alone does not pause dispatch. SQLite failures still abort.
 Only the initial, pre-dispatch start admission can refuse execution for unconfirmed monitoring.
 An inspection failure while flushing after dispatch records `watchdog-unconfirmed`; it does not
 disable the factory, label the completed start as failed or authorize clearing a live watchdog.
@@ -1669,6 +1672,27 @@ Existing configuration, tickets, and runtime state stay unchanged. Reload the fa
 explicitly after a successful refresh. Repeated setup is a no-op only for matching installation
 bytes and source identity. Old or modified generated plugins require refresh. `--check` never
 writes and reports **FILES OK**, not loaded-runtime proof.
+
+### Upgrade a running factory
+
+The policy digest covers every `factory/*.ts` file except `*.test.ts`, so almost every new version
+changes it. The existing Foreman then no longer matches the loaded policy, and execution refuses
+until a new Foreman takes over. Upgrade while no worker or reviewer is running, because step 3
+restarts the runner they use.
+
+1. Back up `.git/factory/state.sqlite`, for example with SQLite's `VACUUM INTO`. Never edit it.
+2. Check out the new version of this source, run `--refresh`, then `--check`.
+3. Reload the factory plugin in every process that loads it. A runner is a separate process:
+   restart its service too. Restart the dashboard service for the new dashboard.
+4. Call `policy-status`. `verified: true` means the digest did not change, and the upgrade is done.
+   `Owner agent does not match the loaded restricted policy` means it did; continue.
+5. Create a thread in the `factory-foreman` mode, on the same runner and repository root as the old
+   Foreman. An old thread keeps its old definition, so it cannot be converted.
+6. From the new thread, follow [Take over a stopped Foreman in the same
+   orb](#take-over-a-stopped-foreman-in-the-same-orb), with `owner` set to the old Foreman's thread
+   ID. Then call `reconcile`.
+7. Confirm that `policy-status` reports `verified: true` with the new digest and owner, and that
+   parked tickets keep their attempt and incident ID.
 
 ### Installed policy identity and governed fixture
 

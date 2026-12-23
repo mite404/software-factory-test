@@ -222,10 +222,12 @@ parked tickets and their dependents remain, once the operator has been told; `re
 
 Read `monitor.problem` when registration is unconfirmed. Only pre-dispatch start admission refuses
 on that failure; an inspection failure after dispatch leaves execution enabled. Reconcile,
-retry-setup, exact-incident resume and pause still run their normal gates and flush
-queued stop notices. Watchdog effects are withheld for that turn, not retried blindly. A watchdog
-failure does not itself pause dispatch or grant permission. Report the monitoring problem separately
-from the recovery result; an unrelated reconcile error does not invalidate confirmed registration.
+retry-setup, exact-incident resume and pause still run their normal gates and flush queued stop
+notices. Watchdog nudges and schedule effects are withheld for that turn, not retried blindly.
+Operator alerts still go out unless the schedule cannot be read or the root/Git fingerprint changed.
+A watchdog failure does not itself pause dispatch or grant permission. Report the monitoring problem
+separately from the recovery result; an unrelated reconcile error does not invalidate confirmed
+registration.
 
 Pause commits the local stop even if schedule inspection or clearing fails. A non-worker thread
 that never owned the factory can pause without owner tools; a former Foreman is refused. The

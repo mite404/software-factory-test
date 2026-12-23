@@ -8967,6 +8967,78 @@ test("owner-authorized repairs retain spending alerts at six and ten on the same
   expect(f.counts()).toEqual({ creates: 1, sends: 10 });
 });
 
+test.each([
+  ["a schedule someone disabled", "drifted", 1],
+  ["an unrelated schedule", "foreign", 1],
+  ["an unreadable schedule", "unreadable", 0],
+  ["a copied repository", "copied", 0],
+] as const)(
+  "a parked alert with %s is sent once or held until it is safe",
+  async (_case, fault, sent) => {
+    const f = await preparationFixture(() => "");
+    const engine = f.factory(() => 1000);
+    await engine.tick("start", "T-owner");
+    f.host.state = async () => "idle";
+    let broken = false;
+    const call = f.tools.call.bind(f.tools);
+    f.tools.call = async (name, input) => {
+      const result = await call(name, input);
+      if (!broken || name !== "amp.get_schedule") return result;
+      if (fault === "unreadable") throw new Error("Tool bridge unavailable");
+      if (fault === "drifted")
+        return {
+          ...(result as object),
+          enabled: false,
+          disabledReason: "user",
+        };
+      return fault === "foreign"
+        ? { title: "Unrelated reminder", prompt: "Keep me" }
+        : result;
+    };
+    const reject = async (attempt: number) => {
+      await writeFile(
+        join(engine.directory, "A.report.json"),
+        JSON.stringify({
+          kind: "candidate",
+          attempt,
+          revision: f.git("rev-parse", "HEAD"),
+          insight: "Verified candidate",
+        }),
+      );
+      return (await engine.tick("reconcile")).runs.A!;
+    };
+    await reject(1);
+    await engine.tick("resume", "T-owner", f.host.state, {
+      ticket: "A",
+      incident: (await reject(2)).incident!.id,
+      decision: "Reviewed failed candidate",
+    });
+    await reject(3);
+    broken = true;
+    const saveFingerprint = (fingerprint: string) => {
+      const storage = openPersistence(engine.directory, []);
+      const original = storage.state.monitor!.fingerprint;
+      storage.state.monitor!.fingerprint = fingerprint;
+      storage.commit(storage.state, "factory", "fixture", "copied");
+      storage.close();
+      return original;
+    };
+    const original = fault === "copied" ? saveFingerprint("elsewhere") : "";
+    expect((await reject(4)).kind).toBe("parked");
+    await engine.tick("reconcile");
+    expect(f.notifications).toHaveLength(sent);
+    broken = false;
+    if (original) saveFingerprint(original);
+    await engine.tick("reconcile");
+    await engine.tick("reconcile");
+    expect(f.notifications).toEqual([
+      expect.objectContaining({
+        body: expect.stringContaining("Repair attempt cap reached"),
+      }),
+    ]);
+  },
+);
+
 test("legacy timing adopts once; complete and dependency-only work stay quiet", async () => {
   const f = await preparationFixture(() => "");
   let at = 1000;

@@ -3975,13 +3975,15 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             );
         }
       }
+      // Set when a watchdog failure withholds `tools` but alerts can still be sent safely.
+      let alertTools: ConnectedTools | undefined;
       flushNotices = async () => {
         parkedIncidents();
         await installMonitoring();
         await reconcileWatchdog();
         await deliverAlerts(
           state,
-          tools,
+          currentTools(alertTools ?? tools),
           now,
           () =>
             commit(
@@ -4158,7 +4160,8 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             throw error;
           }
           commit("factory", "watchdog-unconfirmed", error.message);
-          // Withhold watchdog effects, not incident recovery or queued stop notices.
+          // Withhold watchdog effects, not incident recovery, stop notices or operator alerts.
+          alertTools = error.holdsAlerts ? undefined : tools;
           tools = undefined;
         }
       }
