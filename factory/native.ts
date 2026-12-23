@@ -76,6 +76,8 @@ import {
   dueAlerts,
   dueAutomations,
   reconcileSchedule,
+  wakeOrbAfterReset,
+  wantsClock,
   removePreviousSchedule,
   watchdogFingerprint,
   WatchdogUnavailable,
@@ -239,6 +241,8 @@ export type NativeHost = {
   publicationRepository?(): string | null;
   /** Trusted, explicitly installed remote observation capability. Omission preserves local-only execution. */
   remoteMonitoring?: RemoteMonitoring;
+  /** The Amp thread that owns this orb. Omission means no orb to wake. */
+  orbThread?: ThreadID;
   /** Require supported platform identity before governed execution. @throws On unknown or unrestricted ownership. */
   requireExecution?(owner: ThreadID | undefined): Promise<void>;
   /** Create a worker; omitted effort preserves Amp's model default. */
@@ -4013,7 +4017,24 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             );
           }
         }
+        if (config.execute)
+          await wakeOrbAfterReset(state, tools, host.orbThread, now(), (id) =>
+            commit(
+              id,
+              "provider-orb-wake",
+              state.runs[id]!.incident!.providerLimit!.orbWake!,
+            ),
+          );
+        await stopSpentClock();
       };
+      // Telling the operator can be the last reason for the clock; no later turn is certain.
+      async function stopSpentClock() {
+        if (
+          state.monitor?.schedule === "installed" &&
+          !wantsClock(state, queue, state.automations)
+        )
+          await installMonitoring();
+      }
       // The clock: only a wake from the owner or its observer sends, and only text to the owner.
       async function sendDueAutomations() {
         if (

@@ -5,6 +5,7 @@ import {
   automationEnabled,
   fullyVerified,
   providerResetAt,
+  type Run,
   type State,
   type Task,
 } from "./persistence";
@@ -22,13 +23,47 @@ function enabledAutomations(automations: Automations) {
   return Object.values(automations ?? {}).filter(automationEnabled);
 }
 
-// The clock runs while the factory is started and has work or an enabled automation.
-function wantsClock(state: State, queue: Task[], automations: Automations) {
+// Whether a ticket can progress without the operator. A parked ticket and everything queued behind
+// it cannot.
+function canMove(state: State, task: Task) {
+  const run = state.runs[task.id];
+  return run
+    ? run.kind !== "parked" && !fullyVerified(run)
+    : task.intake !== "planned" &&
+        task.after.every((id) => fullyVerified(state.runs[id]));
+}
+
+function unsentAlerts(state: State, run: Run) {
+  return (run.watchdog?.alerts ?? []).filter(
+    (alert) =>
+      alert.acknowledgedAt === undefined &&
+      !state.monitor?.notifications.some((sent) => sent.id === alert.id),
+  );
+}
+
+// The operator must hear about a parked ticket before its clock stops.
+function unannounced(state: State, run: Run) {
+  return (
+    run.kind === "parked" &&
+    (run.incident?.delivery === "queued" || unsentAlerts(state, run).length > 0)
+  );
+}
+
+/** Whether the clock should run: the factory is started and has an enabled automation, work that
+ * can move without the operator, or a parked ticket the operator has not been told about.
+ */
+export function wantsClock(
+  state: State,
+  queue: Task[],
+  automations: Automations,
+) {
   return (
     state.enabled &&
     (enabledAutomations(automations).length > 0 ||
       Object.values(state.runs).some(
-        (run) => run.kind === "done" && !fullyVerified(run),
+        (run) =>
+          (run.kind === "done" && !fullyVerified(run)) ||
+          unannounced(state, run),
       ) ||
       Object.entries(state.publications ?? {}).some(([ticket, publication]) => {
         const run = state.runs[ticket];
@@ -41,11 +76,7 @@ function wantsClock(state: State, queue: Task[], automations: Automations) {
           run.attempt === publication.attempt
         );
       }) ||
-      queue.some(
-        (task) =>
-          (task.intake !== "planned" || Object.hasOwn(state.runs, task.id)) &&
-          !fullyVerified(state.runs[task.id]),
-      ))
+      queue.some((task) => canMove(state, task)))
   );
 }
 
@@ -57,6 +88,85 @@ function clockMinutes(automations: Automations, checkingStalls: boolean) {
       shortestGapMinutes(record.schedule),
     ),
   );
+}
+
+// ponytail: fixed ceilings on paying for an orb whose ticket stopped moving. Raise the working one
+// if a real build, gate or review stays in one stage for longer.
+const workingMs = 2 * 60 * 60 * 1000;
+const idleMs = 30 * 60 * 1000;
+
+/** Whether the factory's orb must stay awake at `at`: a ticket can move without the operator and
+ * the factory made progress recently, within two hours while a worker, gate or review is active
+ * and within 30 minutes otherwise. A provider limit holds nothing until its reset, then counts
+ * as progress at that moment.
+ */
+export function needsOrb(state: State, queue: Task[], at: number) {
+  const resetOf = (run: Run | undefined) => {
+    const limit = run?.incident?.providerLimit;
+    return limit ? providerResetAt(limit) : 0;
+  };
+  const lastChange = Math.max(
+    0,
+    ...Object.values(state.runs)
+      .flatMap((run) => [run.stageAt ?? 0, resetOf(run)])
+      .filter((time) => time <= at),
+  );
+  return (
+    state.enabled &&
+    queue.some((task) => {
+      const run = state.runs[task.id];
+      const working =
+        run &&
+        !["blocked", "preparation-failed", "uncertain"].includes(run.kind);
+      return (
+        canMove(state, task) &&
+        resetOf(run) <= at &&
+        at - lastChange < (working ? workingMs : idleMs)
+      );
+    })
+  );
+}
+
+/** Schedule one wake of the orb's own thread a minute after each provider reset. The orb sleeps
+ * through a limit, and only its own thread's schedule wakes it; a Foreman on a runner inside it is
+ * asleep too. Each limit is reserved before the call and never retried, so a lost reply cannot
+ * schedule it twice.
+ */
+// ponytail: an early recovery or a pause leaves the wake in place; it costs one short turn. Save
+// the schedule ID and clear it if that happens often.
+export async function wakeOrbAfterReset(
+  state: State,
+  tools: PluginTools | undefined,
+  orbThread: ThreadID | undefined,
+  at: number,
+  save: (ticket: string) => void,
+) {
+  if (!tools || !orbThread || !state.enabled) return;
+  // The watchdog already runs on this thread, so its own wake reaches the orb.
+  if (orbThread === (state.foreman?.observer?.thread ?? state.owner)) return;
+  for (const [ticket, run] of Object.entries(state.runs)) {
+    const limit = run.kind === "done" ? undefined : run.incident?.providerLimit;
+    if (!limit || limit.orbWake || limit.continuation) continue;
+    const reset = providerResetAt(limit);
+    if (reset <= at) continue;
+    limit.orbWake = "sending";
+    save(ticket);
+    try {
+      await tools.call("amp.set_schedule", {
+        title: "Wake orb after provider reset",
+        prompt:
+          "The software factory in this orb waited for a model provider limit to reset. This wake only starts the orb; the factory continues by itself. Do not run commands or change the factory. Reply with one short line saying the orb is awake.",
+        schedule: `${anchor(reset + 60_000)}\nRRULE:FREQ=MINUTELY;COUNT=1`,
+        schedule_label: "Once, after the provider reset",
+        run_mode: "existing",
+        thread: orbThread,
+      });
+      limit.orbWake = "sent";
+    } catch {
+      limit.orbWake = "unknown";
+    }
+    save(ticket);
+  }
 }
 
 /** Names of enabled automations whose latest scheduled minute at or before `at` is not before the
@@ -204,10 +314,19 @@ function delaysWake(schedule: string, at: number) {
   }
 }
 
-// The period of an enabled existing-thread registration, or undefined when its shape drifted.
+// Amp disables a schedule whose wakes queue for an hour, as they do while the orb sleeps. Only the
+// reason observed for that counts; any other disabled schedule stays drift for a person to resolve.
+function disabledByAmp(current: Record<string, unknown>) {
+  return (
+    current.enabled === false && current.disabledReason === "last-run-failed"
+  );
+}
+
+// The period of a usable existing-thread registration, or undefined when its shape drifted.
 function ownedMinutes(current: Record<string, unknown>) {
   const trigger = current.trigger as { schedule?: unknown } | undefined;
-  return current.runMode === "existing" && current.enabled === true
+  return current.runMode === "existing" &&
+    (current.enabled === true || disabledByAmp(current))
     ? recurrenceMinutes(trigger?.schedule)
     : undefined;
 }
@@ -238,8 +357,9 @@ function registration(
   const trigger = current.trigger as { schedule?: unknown } | undefined;
   const minutes = ownedMinutes(current);
   if (minutes === undefined) return "drifted";
-  // Another period is this factory's own registration to retime, like a stale anchor.
-  return minutes === Number(expected.interval ?? watchdogMinutes) &&
+  // Another period, or Amp disabling it, is this factory's own registration to update in place.
+  return !disabledByAmp(current) &&
+    minutes === Number(expected.interval ?? watchdogMinutes) &&
     anchored(trigger!.schedule as string, wakeAt, at)
     ? "owned"
     : "unanchored";
@@ -338,7 +458,9 @@ async function changeRegistration(
                 ? `Every ${minutes} minutes`
                 : `Provider reset, then every ${minutes} minutes`,
             run_mode: "existing",
-            ...(scheduleId ? { schedule_id: scheduleId } : thread),
+            ...(scheduleId
+              ? { schedule_id: scheduleId, enabled: true }
+              : thread),
           }
         : thread,
     )
@@ -648,13 +770,11 @@ export function dueAlerts(state: State, at: number) {
   return Object.entries(state.runs).flatMap(([ticket, run]) =>
     run.kind === "done"
       ? []
-      : (run.watchdog?.alerts ?? [])
-          .filter(
-            (alert) =>
-              alert.acknowledgedAt === undefined &&
-              !monitor.notifications.some((sent) => sent.id === alert.id),
-          )
-          .map((alert) => ({ ticket, alert, due: `${alert.id}:${latest}` })),
+      : unsentAlerts(state, run).map((alert) => ({
+          ticket,
+          alert,
+          due: `${alert.id}:${latest}`,
+        })),
   );
 }
 

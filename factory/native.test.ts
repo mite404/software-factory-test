@@ -4299,6 +4299,50 @@ test.each([undefined, "google/gemini-2.5-pro"])(
   },
 );
 
+test.each([
+  ["sent", "T-orb", "sent"],
+  ["lost", "T-orb", "unknown"],
+  ["not needed on the owner's own orb thread", "T-owner", undefined],
+] as const)(
+  "one orb wake follows a provider reset: %s",
+  async (reply, orbThread, outcome) => {
+    const f = await preparationFixture(() => "");
+    f.host.orbThread = orbThread;
+    const wakes: Record<string, unknown>[] = [];
+    const call = f.tools.call.bind(f.tools);
+    f.tools.call = async (name, input) => {
+      if (name !== "amp.set_schedule" || input.thread !== "T-orb")
+        return call(name, input);
+      wakes.push(input);
+      if (reply === "lost") throw new Error("Lost acknowledgment");
+      return {};
+    };
+    const at = Date.parse("2026-12-23T16:00:00Z");
+    await f.factory(() => at).tick("start", "T-owner");
+    f.host.state = async () => ({
+      kind: "provider-limit",
+      limit: {
+        message: "Usage limit",
+        observedAt: at,
+        resetAt: Date.parse("2026-12-23T18:20:00Z"),
+      },
+    });
+    // Each tick reopens storage, as a restart would.
+    for (const minutes of [0, 1, 150])
+      await f.factory(() => at + minutes * 60_000).tick("reconcile");
+    expect(wakes.map((wake) => wake.schedule)).toEqual(
+      outcome ? ["DTSTART:20261223T182100Z\nRRULE:FREQ=MINUTELY;COUNT=1"] : [],
+    );
+    const directory = join(f.root, ".git/factory");
+    expect(factoryStatus(directory).runs.A).toMatchObject({
+      incident: { providerLimit: { continuation: { outcome: "sent" } } },
+    });
+    expect(
+      factoryStatus(directory).runs.A!.incident!.providerLimit!.orbWake,
+    ).toBe(outcome);
+  },
+);
+
 test("a held provider continuation becomes an ordinary watchdog stall", async () => {
   const f = await preparationFixture(() => "");
   let at = 1000;
@@ -6852,6 +6896,11 @@ test("four rejections park the worker, release only independent work and require
   at += 86_400_000;
   await reopened.tick("reconcile");
   expect(factoryStatus(engine.directory).runs.A).toEqual(state.runs.A);
+  // Only the parked ticket and its dependent remain, so nothing can move until the operator acts.
+  expect(state).toMatchObject({ monitor: { schedule: "installed" } });
+  expect(factoryStatus(engine.directory)).toMatchObject({
+    monitor: { schedule: "cleared" },
+  });
   expect(
     reopened.tick("resume", "T-stranger", f.host.state, request),
   ).rejects.toThrow();
@@ -6958,6 +7007,7 @@ test("four rejections park the worker, release only independent work and require
     f.host.state,
     approvedRequest,
   );
+  expect(resumed).toMatchObject({ monitor: { schedule: "installed" } });
   expect(resumed.runs.A).toMatchObject({
     kind: "running",
     thread: "T-prepared",
@@ -8864,6 +8914,10 @@ test("owner-authorized repairs retain spending alerts at six and ten on the same
   const engine = f.factory(clock);
   await engine.tick("start", "T-owner");
   f.host.state = async () => "idle";
+  const clocks: Record<string, string> = {
+    blocked: "installed",
+    parked: "cleared",
+  };
   for (let attempt = 1; attempt <= 10; attempt++) {
     const before = (await f.factory(clock).tick("status")).runs.A!;
     expect(before).toMatchObject({
@@ -8890,6 +8944,9 @@ test("owner-authorized repairs retain spending alerts at six and ten on the same
     const result = await f.factory(clock).tick("reconcile");
     if (attempt % 2 === 0 || attempt >= 4) {
       expect(result.runs.A!.kind).toBe(attempt >= 4 ? "parked" : "blocked");
+      expect(factoryStatus(engine.directory)).toMatchObject({
+        monitor: { schedule: clocks[result.runs.A!.kind] },
+      });
       await f.factory(clock).tick("resume", "T-owner", f.host.state, {
         ticket: "A",
         incident: result.runs.A!.incident!.id,
