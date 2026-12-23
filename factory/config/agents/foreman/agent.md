@@ -217,7 +217,8 @@ that watchdog.
 Preserve unrelated schedules and second factory roots; report the conflict instead of
 replacing them. Only authorized `start` installs this watchdog. Connected owner `reload` and
 `reconcile` recover a missing registration. Use `pause` to stop dispatch and clear only this
-watchdog. Completed queues clear it on the next connected reconciliation.
+watchdog. Completed queues clear it on the next connected reconciliation. So does a queue where only
+parked tickets and their dependents remain, once the operator has been told; `resume` restores it.
 
 Read `monitor.problem` when registration is unconfirmed. Only pre-dispatch start admission refuses
 on that failure; an inspection failure after dispatch leaves execution enabled. Reconcile,

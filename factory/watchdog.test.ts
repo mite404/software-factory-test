@@ -169,6 +169,83 @@ test("F045 repair: the owned watchdog retimes 30 to 1 to 30 without creating ano
   await expectPeriod(30);
 });
 
+test("the watchdog stops once a parked ticket is announced and returns on resume or independent work", async () => {
+  const state: State = {
+    enabled: true,
+    owner: "T-owner",
+    runs: { A: building(1000) },
+  };
+  const { tools, schedules } = watchdogFixture();
+  const sync = (next = chained) =>
+    reconcileSchedule(
+      "/TEST/project",
+      "/TEST/git",
+      state,
+      [{ id: "A", brief: "PRIVATE", after: [] }, next],
+      tools,
+      () => {},
+    );
+  await sync();
+  const told = {
+    id: "alert",
+    kind: "parked" as const,
+    episode: "stop",
+    attempt: 4,
+    intendedAt: 1000,
+  };
+  const timing = { episode: "stop", progressAt: 1000, attempt: 4 };
+  state.runs.A = { ...parked, watchdog: { ...timing, alerts: [told] } };
+  await sync();
+  expect(schedules.size).toBe(1);
+  state.runs.A = {
+    ...parked,
+    watchdog: { ...timing, alerts: [{ ...told, acknowledgedAt: 1000 }] },
+  };
+  await sync();
+  expect(schedules.size).toBe(0);
+  await sync(independent);
+  expect(schedules.size).toBe(1);
+  await sync();
+  expect(schedules.size).toBe(0);
+  state.runs.A = building(2000);
+  await sync();
+  expect(schedules.get("T-owner")).toMatchObject({ enabled: true });
+});
+
+test.each([
+  ["last-run-failed", true],
+  ["user", false],
+])(
+  "a schedule disabled for %s is restored: %s",
+  async (disabledReason, restored) => {
+    const state: State = {
+      enabled: true,
+      owner: "T-owner",
+      runs: { A: building(1000) },
+    };
+    const { tools, schedules } = watchdogFixture();
+    const sync = () =>
+      reconcileSchedule(
+        "/TEST/project",
+        "/TEST/git",
+        state,
+        [{ id: "A", brief: "PRIVATE", after: [] }],
+        tools,
+        () => {},
+      );
+    await sync();
+    const installed = schedules.get("T-owner")!;
+    schedules.set("T-owner", { ...installed, enabled: false, disabledReason });
+    const outcome = await sync().catch(String);
+    expect(schedules.get("T-owner")).toMatchObject({
+      id: installed.id,
+      enabled: restored,
+    });
+    if (restored) expect(state.monitor?.schedule).toBe("installed");
+    else expect(outcome).toMatch(/drifted/);
+  },
+);
+
 test("owned schedule converges after lost create/clear acknowledgments and preserves conflicts", async () => {
   const directory = await mkdtemp(join(tmpdir(), "factory-schedule-"));
   const storage = openPersistence(directory, []);

@@ -102,6 +102,9 @@ function updateFixtureSchedule(
     prompt: input.prompt,
     trigger: scheduleTrigger(input),
     runMode: input.run_mode,
+    ...(input.enabled === undefined
+      ? {}
+      : { enabled: input.enabled, disabledReason: null }),
   };
   schedules.set(thread, updated);
   return updated;

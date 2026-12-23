@@ -76,6 +76,7 @@ import {
   dueAlerts,
   dueAutomations,
   reconcileSchedule,
+  wantsClock,
   removePreviousSchedule,
   watchdogFingerprint,
   WatchdogUnavailable,
@@ -4013,7 +4014,16 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
             );
           }
         }
+        await stopSpentClock();
       };
+      // Telling the operator can be the last reason for the clock; no later turn is certain.
+      async function stopSpentClock() {
+        if (
+          state.monitor?.schedule === "installed" &&
+          !wantsClock(state, queue, state.automations)
+        )
+          await installMonitoring();
+      }
       // The clock: only a wake from the owner or its observer sends, and only text to the owner.
       async function sendDueAutomations() {
         if (

@@ -6852,6 +6852,11 @@ test("four rejections park the worker, release only independent work and require
   at += 86_400_000;
   await reopened.tick("reconcile");
   expect(factoryStatus(engine.directory).runs.A).toEqual(state.runs.A);
+  // Only the parked ticket and its dependent remain, so nothing can move until the operator acts.
+  expect(state).toMatchObject({ monitor: { schedule: "installed" } });
+  expect(factoryStatus(engine.directory)).toMatchObject({
+    monitor: { schedule: "cleared" },
+  });
   expect(
     reopened.tick("resume", "T-stranger", f.host.state, request),
   ).rejects.toThrow();
@@ -6958,6 +6963,7 @@ test("four rejections park the worker, release only independent work and require
     f.host.state,
     approvedRequest,
   );
+  expect(resumed).toMatchObject({ monitor: { schedule: "installed" } });
   expect(resumed.runs.A).toMatchObject({
     kind: "running",
     thread: "T-prepared",
@@ -8864,6 +8870,10 @@ test("owner-authorized repairs retain spending alerts at six and ten on the same
   const engine = f.factory(clock);
   await engine.tick("start", "T-owner");
   f.host.state = async () => "idle";
+  const clocks: Record<string, string> = {
+    blocked: "installed",
+    parked: "cleared",
+  };
   for (let attempt = 1; attempt <= 10; attempt++) {
     const before = (await f.factory(clock).tick("status")).runs.A!;
     expect(before).toMatchObject({
@@ -8890,6 +8900,9 @@ test("owner-authorized repairs retain spending alerts at six and ten on the same
     const result = await f.factory(clock).tick("reconcile");
     if (attempt % 2 === 0 || attempt >= 4) {
       expect(result.runs.A!.kind).toBe(attempt >= 4 ? "parked" : "blocked");
+      expect(factoryStatus(engine.directory)).toMatchObject({
+        monitor: { schedule: clocks[result.runs.A!.kind] },
+      });
       await f.factory(clock).tick("resume", "T-owner", f.host.state, {
         ticket: "A",
         incident: result.runs.A!.incident!.id,
