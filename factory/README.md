@@ -908,8 +908,11 @@ separate effects. Every create or clear is followed by inspection, even after a 
 If inspection is unavailable, status records `monitor.schedule=unknown`; the next connected
 reconciliation inspects before taking any remote action. `monitor.problem` explains the failure.
 Reconcile, retry-setup, exact-incident resume and pause continue under their normal gates, including
-queued stop-notice delivery, but withhold watchdog nudges, alerts and further schedule effects for
-that turn. A registration failure alone does not pause dispatch. SQLite failures still abort.
+queued stop-notice delivery, but withhold watchdog nudges and further schedule effects for that
+turn. Operator alerts still go out when the schedule is drifted, foreign or unconfirmed. They wait,
+unsent, when the schedule cannot be read, because a failed send is never repeated, and when the root
+or Git fingerprint changed, because a copied factory must not alert.
+A registration failure alone does not pause dispatch. SQLite failures still abort.
 Only the initial, pre-dispatch start admission can refuse execution for unconfirmed monitoring.
 An inspection failure while flushing after dispatch records `watchdog-unconfirmed`; it does not
 disable the factory, label the completed start as failed or authorize clearing a live watchdog.
