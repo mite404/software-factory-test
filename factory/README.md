@@ -1673,6 +1673,27 @@ explicitly after a successful refresh. Repeated setup is a no-op only for matchi
 bytes and source identity. Old or modified generated plugins require refresh. `--check` never
 writes and reports **FILES OK**, not loaded-runtime proof.
 
+### Upgrade a running factory
+
+The policy digest covers every `factory/*.ts` file except `*.test.ts`, so almost every new version
+changes it. The existing Foreman then no longer matches the loaded policy, and execution refuses
+until a new Foreman takes over. Upgrade while no worker or reviewer is running, because step 3
+restarts the runner they use.
+
+1. Back up `.git/factory/state.sqlite`, for example with SQLite's `VACUUM INTO`. Never edit it.
+2. Check out the new version of this source, run `--refresh`, then `--check`.
+3. Reload the factory plugin in every process that loads it. A runner is a separate process:
+   restart its service too. Restart the dashboard service for the new dashboard.
+4. Call `policy-status`. `verified: true` means the digest did not change, and the upgrade is done.
+   `Owner agent does not match the loaded restricted policy` means it did; continue.
+5. Create a thread in the `factory-foreman` mode, on the same runner and repository root as the old
+   Foreman. An old thread keeps its old definition, so it cannot be converted.
+6. From the new thread, follow [Take over a stopped Foreman in the same
+   orb](#take-over-a-stopped-foreman-in-the-same-orb), with `owner` set to the old Foreman's thread
+   ID. Then call `reconcile`.
+7. Confirm that `policy-status` reports `verified: true` with the new digest and owner, and that
+   parked tickets keep their attempt and incident ID.
+
 ### Installed policy identity and governed fixture
 
 The generated header binds the absolute root, factory TypeScript source digest and bundle digest.
