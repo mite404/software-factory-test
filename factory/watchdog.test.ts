@@ -8,9 +8,81 @@ import {
   factoryEvents,
   factoryStatus,
   openPersistence,
+  type Run,
   type State,
+  type StopIncident,
+  type Task,
 } from "./persistence";
-import { deliverAlerts, reconcileSchedule } from "./watchdog";
+import { deliverAlerts, needsOrb, reconcileSchedule } from "./watchdog";
+
+const noon = Date.parse("2026-12-23T12:00:00Z");
+const minutesAgo = (minutes: number) => noon - minutes * 60_000;
+const building = (stageAt: number): Run => ({
+  kind: "running",
+  base: "abc",
+  worktree: "/TEST/worktree",
+  thread: "T-worker",
+  attempt: 1,
+  delivery: "sent",
+  stageAt,
+});
+const accepted: Run = {
+  kind: "done",
+  thread: "T-worker",
+  revision: "def",
+  insight: "Verified",
+  stageAt: minutesAgo(5),
+};
+const parked: Run = {
+  kind: "parked",
+  thread: "T-worker",
+  reason: "Attempt cap",
+  repair: building(minutesAgo(5)) as Extract<Run, { kind: "running" }>,
+  stageAt: minutesAgo(5),
+};
+const escalated = (stageAt: number): Run => ({
+  kind: "blocked",
+  reason: "Waiting",
+  stageAt,
+});
+const limited = (resetAt: number): Run => ({
+  ...building(minutesAgo(240)),
+  incident: {
+    id: "limit",
+    owner: "T-owner",
+    ticket: "A",
+    attempt: 1,
+    base: "abc",
+    reason: "provider-limit",
+    recovery: "wait",
+    providerLimit: { message: "limit", observedAt: minutesAgo(240), resetAt },
+  } as unknown as StopIncident,
+});
+const chained = { id: "B", brief: "PRIVATE", after: ["A"] };
+const independent = { id: "B", brief: "PRIVATE", after: [] };
+
+test.each<[string, Run, Task, boolean]>([
+  ["a worker builds", building(minutesAgo(119)), chained, true],
+  ["the Foreman can act", escalated(minutesAgo(29)), chained, true],
+  ["the Foreman is stuck", escalated(minutesAgo(30)), chained, false],
+  ["nothing moved for two hours", building(minutesAgo(120)), chained, false],
+  ["the next ticket can dispatch", accepted, chained, true],
+  [
+    "only planned work remains",
+    accepted,
+    { ...chained, intake: "planned", outcome: "Public plan" },
+    false,
+  ],
+  ["a parked ticket holds its dependents", parked, chained, false],
+  ["a parked ticket leaves independent work", parked, independent, true],
+  ["a provider limit has not reset", limited(noon + 1), chained, false],
+  ["a provider limit just reset", limited(noon), chained, true],
+])("orb lease when %s", (_case, run, next, expected) => {
+  const queue = [{ id: "A", brief: "PRIVATE", after: [] }, next];
+  const state: State = { enabled: true, owner: "T-owner", runs: { A: run } };
+  expect(needsOrb(state, queue, noon)).toBe(expected);
+  expect(needsOrb({ ...state, enabled: false }, queue, noon)).toBe(false);
+});
 
 test("planning metadata cannot drop monitoring for an existing active run", async () => {
   const state: State = { enabled: true, owner: "T-owner", runs: {} };

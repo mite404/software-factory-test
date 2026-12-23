@@ -5,6 +5,7 @@ import {
   automationEnabled,
   fullyVerified,
   providerResetAt,
+  type Run,
   type State,
   type Task,
 } from "./persistence";
@@ -20,6 +21,16 @@ type Automations = State["automations"];
 
 function enabledAutomations(automations: Automations) {
   return Object.values(automations ?? {}).filter(automationEnabled);
+}
+
+// Whether a ticket can progress without the operator. A parked ticket and everything queued behind
+// it cannot.
+function canMove(state: State, task: Task) {
+  const run = state.runs[task.id];
+  return run
+    ? run.kind !== "parked" && !fullyVerified(run)
+    : task.intake !== "planned" &&
+        task.after.every((id) => fullyVerified(state.runs[id]));
 }
 
 // The clock runs while the factory is started and has work or an enabled automation.
@@ -56,6 +67,43 @@ function clockMinutes(automations: Automations, checkingStalls: boolean) {
     ...enabledAutomations(automations).map((record) =>
       shortestGapMinutes(record.schedule),
     ),
+  );
+}
+
+// ponytail: fixed ceilings on paying for an orb whose ticket stopped moving. Raise the working one
+// if a real build, gate or review stays in one stage for longer.
+const workingMs = 2 * 60 * 60 * 1000;
+const idleMs = 30 * 60 * 1000;
+
+/** Whether the factory's orb must stay awake at `at`: a ticket can move without the operator and
+ * the factory made progress recently, within two hours while a worker, gate or review is active
+ * and within 30 minutes otherwise. A provider limit holds nothing until its reset, then counts
+ * as progress at that moment.
+ */
+export function needsOrb(state: State, queue: Task[], at: number) {
+  const resetOf = (run: Run | undefined) => {
+    const limit = run?.incident?.providerLimit;
+    return limit ? providerResetAt(limit) : 0;
+  };
+  const lastChange = Math.max(
+    0,
+    ...Object.values(state.runs)
+      .flatMap((run) => [run.stageAt ?? 0, resetOf(run)])
+      .filter((time) => time <= at),
+  );
+  return (
+    state.enabled &&
+    queue.some((task) => {
+      const run = state.runs[task.id];
+      const working =
+        run &&
+        !["blocked", "preparation-failed", "uncertain"].includes(run.kind);
+      return (
+        canMove(state, task) &&
+        resetOf(run) <= at &&
+        at - lastChange < (working ? workingMs : idleMs)
+      );
+    })
   );
 }
 

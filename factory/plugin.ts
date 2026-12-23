@@ -3,6 +3,7 @@ import type {
   PluginConfirmOptions,
   PluginTools,
   PluginToolContext,
+  Subscription,
   ThreadMessage,
   ThreadMessagesOptions,
 } from "@ampcode/plugin";
@@ -52,7 +53,7 @@ import {
   type Bookkeeping,
   type NativeHost,
 } from "./native";
-import { observerInstructions } from "./watchdog";
+import { needsOrb, observerInstructions } from "./watchdog";
 
 const controlActions = [
   "status",
@@ -875,6 +876,36 @@ export default function registerFactory(
     }
   }
 
+  async function orbNeeded() {
+    const config = await effectiveConfiguration(root);
+    const queue = tasks(
+      JSON.parse(await readFile(config.tickets, "utf8")),
+      true,
+    );
+    return needsOrb(factoryStatus(factory.directory), queue, Date.now());
+  }
+
+  // Runner threads and services do not count as orb activity, so without a lease the orb pauses
+  // under a working worker. Unreadable state releases the lease rather than paying for it.
+  let lease: Promise<Subscription> | undefined;
+  async function holdOrb() {
+    const needed = await orbNeeded().catch(() => false);
+    if (stopped || needed === !!lease) return;
+    const held = lease;
+    try {
+      lease = needed ? amp.system.executor.keepAlive() : undefined;
+      if (held) (await held).unsubscribe();
+      await lease;
+      amp.logger.log(`factory orb lease ${needed ? "taken" : "released"}`);
+    } catch (error) {
+      // Outside an Amp-managed orb every request rejects; there is nothing to keep awake.
+      lease = undefined;
+      amp.logger.log("factory orb lease unavailable", String(error));
+    }
+  }
+  const orbTimer = setInterval(() => void holdOrb(), 60_000);
+  void holdOrb();
+
   // Native Amp events supply state changes; this model-free heartbeat detects stale observations.
   const heartbeat = setInterval(() => {
     void publish();
@@ -1280,6 +1311,11 @@ export default function registerFactory(
   amp.onDispose(() => {
     stopped = true;
     clearInterval(heartbeat);
+    clearInterval(orbTimer);
+    void lease?.then(
+      (held) => held.unsubscribe(),
+      () => {},
+    );
     for (const subscription of subscriptions) subscription.unsubscribe();
   });
   // Automatic plugin-load recovery waits for confirmed monitoring; explicit reconciles still run.

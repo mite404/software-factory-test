@@ -102,6 +102,114 @@ test("usage collection stays unavailable without verifier isolation", async () =
   }
 });
 
+test("the plugin holds one orb lease while a ticket can move and drops it on pause and unload", async () => {
+  const root = await mkdtemp(join(tmpdir(), "factory-plugin-lease-"));
+  const directory = join(root, ".git/factory");
+  let dispose = () => {};
+  let check: (() => void) | undefined;
+  let held = 0;
+  let requests = 0;
+  const timers = spyOn(globalThis, "setInterval").mockImplementation(((
+    run: () => void,
+    ms: number,
+  ) => {
+    if (ms === 60_000) check = run;
+  }) as unknown as typeof setInterval);
+  const save = (enabled: boolean) => {
+    const storage = openPersistence(directory, []);
+    storage.commit(
+      {
+        enabled,
+        owner: "T-owner",
+        runs: {
+          A: {
+            kind: "running",
+            base: "a".repeat(40),
+            worktree: join(root, "worktree"),
+            thread: "T-worker",
+            attempt: 1,
+            delivery: "sent",
+          },
+        },
+      },
+      "A",
+      "fixture",
+      "Worker running",
+    );
+    storage.close();
+  };
+  const settled = async (expected: number) => {
+    for (let tries = 0; held !== expected && tries < 200; tries++)
+      await Bun.sleep(10);
+    expect(held).toBe(expected);
+  };
+  try {
+    git(root, "init", "-q");
+    await writeFile(join(root, "prd.md"), "Fixture");
+    await writeFile(
+      join(root, "tickets.json"),
+      JSON.stringify([{ id: "A", brief: "PRIVATE", after: [] }]),
+    );
+    await writeFile(
+      join(root, ".factory.json"),
+      JSON.stringify({
+        version: 1,
+        capacity: 1,
+        workerModel: "openai/gpt-6-luna",
+        prd: "prd.md",
+        tickets: "tickets.json",
+        scope: ["src/"],
+        verify: "true",
+        permissions: { execute: true, publish: false, externalTickets: false },
+      }),
+    );
+    save(true);
+    registerFactory(
+      {
+        logger: { log() {} },
+        system: {
+          executor: {
+            async keepAlive() {
+              held++;
+              requests++;
+              return { unsubscribe: () => held-- };
+            },
+          },
+        },
+        threads: {
+          get: () => ({
+            state: { get: async () => "running", subscribe() {} },
+            title: { subscribe() {} },
+          }),
+        },
+        registerTool() {},
+        on() {},
+        onDispose(handler: () => void) {
+          dispose = handler;
+        },
+      } as unknown as PluginAPI,
+      root,
+      openStore,
+    );
+    await settled(1);
+    check!();
+    await Bun.sleep(100);
+    expect(requests).toBe(1);
+    save(false);
+    check!();
+    await settled(0);
+    save(true);
+    check!();
+    await settled(1);
+    dispose();
+    await settled(0);
+  } finally {
+    timers.mockRestore();
+    dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("native discovery controls settle an exhausted pass without creating a child", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-plugin-discovery-"));
   const directory = join(root, ".git/factory");
