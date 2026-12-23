@@ -4299,6 +4299,50 @@ test.each([undefined, "google/gemini-2.5-pro"])(
   },
 );
 
+test.each([
+  ["sent", "T-orb", "sent"],
+  ["lost", "T-orb", "unknown"],
+  ["not needed on the owner's own orb thread", "T-owner", undefined],
+] as const)(
+  "one orb wake follows a provider reset: %s",
+  async (reply, orbThread, outcome) => {
+    const f = await preparationFixture(() => "");
+    f.host.orbThread = orbThread;
+    const wakes: Record<string, unknown>[] = [];
+    const call = f.tools.call.bind(f.tools);
+    f.tools.call = async (name, input) => {
+      if (name !== "amp.set_schedule" || input.thread !== "T-orb")
+        return call(name, input);
+      wakes.push(input);
+      if (reply === "lost") throw new Error("Lost acknowledgment");
+      return {};
+    };
+    const at = Date.parse("2026-12-23T16:00:00Z");
+    await f.factory(() => at).tick("start", "T-owner");
+    f.host.state = async () => ({
+      kind: "provider-limit",
+      limit: {
+        message: "Usage limit",
+        observedAt: at,
+        resetAt: Date.parse("2026-12-23T18:20:00Z"),
+      },
+    });
+    // Each tick reopens storage, as a restart would.
+    for (const minutes of [0, 1, 150])
+      await f.factory(() => at + minutes * 60_000).tick("reconcile");
+    expect(wakes.map((wake) => wake.schedule)).toEqual(
+      outcome ? ["DTSTART:20261223T182100Z\nRRULE:FREQ=MINUTELY;COUNT=1"] : [],
+    );
+    const directory = join(f.root, ".git/factory");
+    expect(factoryStatus(directory).runs.A).toMatchObject({
+      incident: { providerLimit: { continuation: { outcome: "sent" } } },
+    });
+    expect(
+      factoryStatus(directory).runs.A!.incident!.providerLimit!.orbWake,
+    ).toBe(outcome);
+  },
+);
+
 test("a held provider continuation becomes an ordinary watchdog stall", async () => {
   const f = await preparationFixture(() => "");
   let at = 1000;

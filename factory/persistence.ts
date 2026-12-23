@@ -240,6 +240,8 @@ export type StopIncident = {
   providerLimit?: ProviderLimit & {
     thread: ThreadID;
     continuation?: { at: number; outcome: "sending" | "sent" | "unknown" };
+    /** The one-time wake of the orb's own thread after the reset; reserved before it is sent. */
+    orbWake?: "sending" | "sent" | "unknown";
   };
   delivery: "queued" | "sent";
   notifiedAt?: number;
@@ -2443,12 +2445,16 @@ function validateProviderIncident(
 ) {
   if (incident.reason !== "provider-limit") return;
   const limit = record(incident.providerLimit);
-  const valid =
-    thread(limit.thread) &&
-    text(limit.message) &&
-    timestamp(limit.observedAt) &&
-    (limit.resetAt === undefined || timestamp(limit.resetAt)) &&
-    validContinuation(limit.continuation);
+  const valid = [
+    thread(limit.thread),
+    text(limit.message),
+    timestamp(limit.observedAt),
+    limit.resetAt === undefined || timestamp(limit.resetAt),
+    validContinuation(limit.continuation),
+    new Set<unknown>([undefined, "sending", "sent", "unknown"]).has(
+      limit.orbWake,
+    ),
+  ].every(Boolean);
   if (incident.recovery !== "wait" || !valid)
     throw new Error(`Invalid provider limit ${id}`);
 }

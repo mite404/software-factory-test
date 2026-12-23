@@ -938,12 +938,14 @@ worker. The plugin checks once a minute and holds an `amp.system.executor.keepAl
 an admitted ticket can move without the operator. It releases the lease when the factory is paused
 or finished, when only parked tickets or their dependents remain, or when no ticket has changed
 stage for two hours while a worker, gate or review is active, or for 30 minutes otherwise. It
-releases the lease during a provider limit and takes it again from the saved reset time, if the orb
-is awake then. The lease uses paid orb time and is best effort: a manual pause or exhausted credits
-still pauses the orb. While the orb sleeps, watchdog wakes for a Foreman on a runner inside it have
-been observed to queue until Amp disables the schedule with `last-run-failed`; the next connected
-owner turn restores it. Outside an Amp-managed orb the request is refused, logged and has no other
-effect.
+releases the lease during a provider limit and takes it again from the saved reset time. The
+connected owner also schedules one wake of the orb's own thread, a minute after that reset, because
+a sleeping orb cannot wake itself. That costs one short agent turn per limit. An uncertain schedule
+call is recorded as `orbWake: "unknown"` and never repeated. The lease uses paid orb time and is
+best effort: a manual pause or exhausted credits still pauses the orb. While the orb sleeps,
+watchdog wakes for a Foreman on a runner inside it have been observed to queue until Amp disables
+the schedule with `last-run-failed`; the next connected owner turn restores it. Outside an
+Amp-managed orb the request is refused, logged and has no other effect.
 
 Pause persists the local stop before inspecting or clearing any remote schedule. Non-worker,
 non-reviewer threads other than former Foremen can pause, reconcile or reload without schedule or

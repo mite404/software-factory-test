@@ -127,6 +127,48 @@ export function needsOrb(state: State, queue: Task[], at: number) {
   );
 }
 
+/** Schedule one wake of the orb's own thread a minute after each provider reset. The orb sleeps
+ * through a limit, and only its own thread's schedule wakes it; a Foreman on a runner inside it is
+ * asleep too. Each limit is reserved before the call and never retried, so a lost reply cannot
+ * schedule it twice.
+ */
+// ponytail: an early recovery or a pause leaves the wake in place; it costs one short turn. Save
+// the schedule ID and clear it if that happens often.
+export async function wakeOrbAfterReset(
+  state: State,
+  tools: PluginTools | undefined,
+  orbThread: ThreadID | undefined,
+  at: number,
+  save: (ticket: string) => void,
+) {
+  if (!tools || !orbThread || !state.enabled) return;
+  // The watchdog already runs on this thread, so its own wake reaches the orb.
+  if (orbThread === (state.foreman?.observer?.thread ?? state.owner)) return;
+  for (const [ticket, run] of Object.entries(state.runs)) {
+    const limit = run.kind === "done" ? undefined : run.incident?.providerLimit;
+    if (!limit || limit.orbWake || limit.continuation) continue;
+    const reset = providerResetAt(limit);
+    if (reset <= at) continue;
+    limit.orbWake = "sending";
+    save(ticket);
+    try {
+      await tools.call("amp.set_schedule", {
+        title: "Wake orb after provider reset",
+        prompt:
+          "The software factory in this orb waited for a model provider limit to reset. This wake only starts the orb; the factory continues by itself. Do not run commands or change the factory. Reply with one short line saying the orb is awake.",
+        schedule: `${anchor(reset + 60_000)}\nRRULE:FREQ=MINUTELY;COUNT=1`,
+        schedule_label: "Once, after the provider reset",
+        run_mode: "existing",
+        thread: orbThread,
+      });
+      limit.orbWake = "sent";
+    } catch {
+      limit.orbWake = "unknown";
+    }
+    save(ticket);
+  }
+}
+
 /** Names of enabled automations whose latest scheduled minute at or before `at` is not before the
  * time they were armed and is later than their last run. However many wakes were missed, that is
  * one name once; a send that was recorded, even with an unknown outcome, is never due again.

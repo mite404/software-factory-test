@@ -725,6 +725,10 @@ export default function registerFactory(
     },
     publicationRepository: () => githubRepository(root, "origin"),
     remoteMonitoring,
+    // Amp gives every process in an orb, services and runners included, the orb's own thread ID.
+    orbThread: process.env.AMP_ORB
+      ? (process.env.AMP_THREAD_ID as NativeHost["orbThread"])
+      : undefined,
     messages: (id, options) => amp.threads.get(id).messages(options),
     watch(id, wake) {
       const thread = amp.threads.get(id);

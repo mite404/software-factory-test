@@ -254,7 +254,8 @@ Clock-only UTC resets more than five hours plus five minutes ahead mean the prev
 already due. A first observation at 19:11 of `resets 7pm (UTC)` continues immediately, not tomorrow.
 If stall checks and automations do not need earlier wakes, the watchdog aims a wake at the reset
 plus one minute. The provider continuation remains gated by the saved reset or observed recovery.
-No model or provider switch occurs.
+The factory also schedules one wake of the orb's own thread for that minute, since the orb sleeps
+through the limit. Do not add another. No model or provider switch occurs.
 Do not send a separate continuation. `continuation.outcome` values `sending` and `unknown` remain
 held across restart and require inspection, not a retry. After a sent continuation, only a different
 provider message or a parsed reset later than the continuation opens a new incident. A later read
