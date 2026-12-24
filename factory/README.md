@@ -489,6 +489,10 @@ Both blocked repairs and parked runs retain the original worker and repair check
 The owning Foreman can call `resume` with `ticket`, the current `incident` ID, and a nonempty
 `decision` after inspecting the evidence. At attempt four or later, the plugin also requires a
 human confirmation dialog (`requireHuman: true`). Model-supplied decision text is not approval.
+Before showing the dialog, the plugin runs the resume checks below without the coordinator lock.
+It returns any blocker to the Foreman by name, such as uncommitted changes in the worker worktree,
+and asks nobody to approve. Native resume repeats the checks after approval, since either checkout
+can change while the dialog waits.
 The platform's authenticated responder user ID is bound to the exact owner, ticket, rejected
 attempt, incident, candidate base and current integration HEAD. Missing attribution, denial,
 cancellation or any changed binding refuses without resuming. The dialog holds no coordinator

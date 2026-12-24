@@ -1400,6 +1400,14 @@ function requireWorktree(root: string, worktree: string) {
     );
 }
 
+function requireClean(name: string, path: string) {
+  const changes = git(path, "status", "--porcelain");
+  if (changes)
+    throw new Error(
+      `${name} has uncommitted changes in ${path}:\n${changes.slice(0, 1000)}`,
+    );
+}
+
 function requireSetupStopped(pid: number | undefined) {
   if (pid === undefined) return;
   try {
@@ -3794,6 +3802,87 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
       );
   }
 
+  async function verifyRepair(
+    state: State,
+    twoLanes: boolean,
+    ticket: string,
+    repair: Extract<Run, { kind: "running" }>,
+    observe: NativeHost["state"],
+  ) {
+    if ((await observe(repair.thread)) !== "idle")
+      throw new Error("Original worker must be observed idle before repair");
+    requireWorktree(root, repair.worktree);
+    const published = state.publications?.[ticket];
+    const remoteRepair =
+      published?.revision === repair.base && published.worker === repair.thread;
+    // Two lanes and post-publication repairs can rebase onto a descendant at acceptance.
+    const head = git(root, "rev-parse", "HEAD");
+    if (
+      head !== repair.base &&
+      !((twoLanes || remoteRepair) && descends(root, repair.base, head))
+    )
+      throw new Error(
+        `Integration checkout moved from repair base ${repair.base} to ${head}`,
+      );
+    requireClean("Integration checkout", root);
+    requireClean("Worker worktree", repair.worktree);
+  }
+
+  // Every resume check that needs no approval. The locked resume repeats it after the dialog.
+  async function resumeCheckpoint(
+    state: State,
+    twoLanes: boolean,
+    ticket: string,
+    run: Extract<Run, { kind: "blocked" | "parked" }>,
+    repair: Extract<Run, { kind: "running" }>,
+    observe: NativeHost["state"],
+  ) {
+    if (laneHeld(state.runs, runLane(run), "resume", twoLanes, ticket))
+      throw new Error(
+        "Resolve active or uncertain work before resuming a repair",
+      );
+    let checkpoint = repair;
+    if (run.kind === "parked") {
+      const base = git(root, "rev-parse", "HEAD");
+      if (!descends(root, repair.base, base))
+        throw new Error(
+          `Integration checkout ${base} no longer contains repair base ${repair.base}`,
+        );
+      checkpoint = { ...repair, base };
+    }
+    await verifyRepair(state, twoLanes, ticket, checkpoint, observe);
+    return checkpoint;
+  }
+
+  /** Check that a capped resume can succeed before asking a person to approve it. Reads only.
+   * @throws With the exact blocker, or on invalid configuration. */
+  async function checkResume(
+    request: { ticket: string; decision: string },
+    observe: NativeHost["state"] = host.state,
+  ) {
+    const config = await effectiveConfiguration(root);
+    const state = factoryStatus(directory);
+    const run = state.runs[request.ticket];
+    text(request.decision);
+    if (!config.execute)
+      throw new Error("Grant permissions.execute before resuming a repair");
+    if (!admitsRun(run, "resume"))
+      throw new Error(
+        "Resume requires a blocked or parked ticket with its original worker",
+      );
+    const repair =
+      run.repair ?? (run.kind === "blocked" ? run.checkpoint : undefined);
+    if (!repair) throw new Error("No resumable worker checkpoint");
+    await resumeCheckpoint(
+      state,
+      !!config.lightWorker,
+      request.ticket,
+      run,
+      repair,
+      observe,
+    );
+  }
+
   async function reconcile(
     action:
       | "start"
@@ -4292,28 +4381,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           ? preflightCheckpoint(task, blocked, report)
           : legacyRepairCheckpoint(task, blocked, report);
       }
-      async function verifyRepair(
-        ticket: string,
-        repair: Extract<Run, { kind: "running" }>,
-      ) {
-        if ((await observe(repair.thread)) !== "idle")
-          throw new Error(
-            "Original worker must be observed idle before repair",
-          );
-        requireWorktree(root, repair.worktree);
-        const published = state.publications?.[ticket];
-        const remoteRepair =
-          published?.revision === repair.base &&
-          published.worker === repair.thread;
-        // Two lanes and post-publication repairs can rebase onto a descendant at acceptance.
-        if (
-          !(config.lightWorker || remoteRepair
-            ? remoteRepairBase(root, repair.base)
-            : unchanged(root, repair.base)) ||
-          git(repair.worktree, "status", "--porcelain")
-        )
-          throw new Error("Repair base or registered worker worktree changed");
-      }
       async function resumeRepair() {
         if (!config.execute || text(owner) !== state.owner)
           throw new Error("Only the Foreman may resume an authorized repair");
@@ -4330,10 +4397,6 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           throw new Error(
             "Resume requires a blocked or parked ticket with its original worker",
           );
-        if (laneHeld(state.runs, runLane(blocked), "resume", twoLanes, ticket))
-          throw new Error(
-            "Resolve active or uncertain work before resuming a repair",
-          );
         const repair = await repairCheckpoint(task, blocked);
         requireIncident(blocked.incident, {
           id: request.incident,
@@ -4342,15 +4405,17 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           attempt: repair.attempt,
           base: repair.base,
         });
-        let checkpoint = repair;
+        const checkpoint = await resumeCheckpoint(
+          state,
+          twoLanes,
+          ticket,
+          blocked,
+          repair,
+          observe,
+        );
         let feedback = `${blocked.reason}\nForeman decision: ${decision}`;
-        if (blocked.kind === "parked") {
-          const base = git(root, "rev-parse", "HEAD");
-          git(root, "merge-base", "--is-ancestor", repair.base, base);
-          checkpoint = { ...repair, base };
-          feedback += `\nRebase onto ${base} before submitting the next candidate.`;
-        }
-        await verifyRepair(ticket, checkpoint);
+        if (blocked.kind === "parked")
+          feedback += `\nRebase onto ${checkpoint.base} before submitting the next candidate.`;
         requireHumanResume("resume", state, owner, request);
         const confirmation = request.humanConfirmation;
         state.runs[ticket] = {
@@ -4709,7 +4774,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           run.rejectedBy === "report" &&
           run.rejectedAttempt === run.attempt - 1;
         if (run.feedback && !automaticReportRepair)
-          await verifyRepair(task.id, run);
+          await verifyRepair(state, twoLanes, task.id, run, observe);
         const lessons = relevantHandoff(task, run);
         if (lessons.length) run.handoffLessons = lessons.map(({ id }) => id);
         else delete run.handoffLessons;
@@ -8167,6 +8232,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
   }
   return {
     tick,
+    checkResume,
     discovery,
     nativeHook,
     automation,

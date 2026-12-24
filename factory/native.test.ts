@@ -6764,7 +6764,7 @@ test("four rejections park the worker, release only independent work and require
             decision: "Do not repin a blocked repair",
           })
           .catch(String),
-      ).toMatch(/Repair base/);
+      ).toMatch(/moved from repair base/);
       f.git("reset", "--hard", originalBase);
       await engine.tick("resume", "T-owner", f.host.state, {
         ticket: "A",
@@ -6917,14 +6917,17 @@ test("four rejections park the worker, release only independent work and require
     }),
   ).rejects.toThrow(/nonempty/);
   const beforeResume = factoryEvents(engine.directory);
-  for (const worktree of [f.root, f.worktree]) {
+  for (const [worktree, blocker] of [
+    [f.root, "Integration checkout"],
+    [f.worktree, "Worker worktree"],
+  ] as const) {
     const dirty = join(worktree, "dirty");
     await writeFile(dirty, "uncommitted");
     expect(
       await reopened
         .tick("resume", "T-owner", f.host.state, request)
         .catch(String),
-    ).toMatch(/Repair base or registered worker worktree changed/);
+    ).toContain(`${blocker} has uncommitted changes in ${worktree}:\n?? dirty`);
     await rm(dirty);
   }
   const unrelated = f.git(
@@ -6939,7 +6942,7 @@ test("four rejections park the worker, release only independent work and require
     await reopened
       .tick("resume", "T-owner", f.host.state, request)
       .catch(String),
-  ).toMatch(/merge-base/);
+  ).toContain(`no longer contains repair base ${notice.base}`);
   f.git("reset", "--hard", advancedBase);
   request.humanConfirmation.integrationBase = advancedBase;
   expect(factoryStatus(engine.directory).runs.A).toEqual(state.runs.A);
@@ -9397,7 +9400,7 @@ test.each([false, true])(
     await writeFile(join(f.worktree, "unfinished"), "retain");
     expect(
       f.factory().tick("resume", "T-owner", f.host.state, request),
-    ).rejects.toThrow(/changed/);
+    ).rejects.toThrow(/uncommitted changes/);
     await rm(join(f.worktree, "unfinished"));
     const resumed = await f
       .factory()
@@ -9424,7 +9427,9 @@ test.each([false, true])(
       "-qm",
       "moved base",
     );
-    expect(f.factory().tick("start", "T-owner")).rejects.toThrow(/changed/);
+    expect(f.factory().tick("start", "T-owner")).rejects.toThrow(
+      /moved from repair base/,
+    );
     expect(f.counts()).toEqual({ creates: 1, sends: 1 });
     f.git("reset", "--hard", base);
     await f.factory().tick("start", "T-owner");
@@ -11047,12 +11052,12 @@ test.each(["high", undefined])(
       await writeFile(join(worktree, "unexpected"), "setup dirt");
       expect(
         factory.tick("resume", "T-owner", host.state, repair),
-      ).rejects.toThrow(/changed/);
+      ).rejects.toThrow(/uncommitted changes/);
       await rm(join(worktree, "unexpected"));
       await writeFile(join(root, "unexpected"), "integration dirt");
       expect(
         factory.tick("resume", "T-owner", host.state, repair),
-      ).rejects.toThrow(/changed/);
+      ).rejects.toThrow(/uncommitted changes/);
       await rm(join(root, "unexpected"));
       const resumed = await Promise.allSettled([
         factory.tick("resume", "T-owner", host.state, repair),
@@ -11070,7 +11075,9 @@ test.each(["high", undefined])(
       host.state = async () => "idle";
       const base = git("rev-parse", "HEAD");
       git("commit", "--allow-empty", "-qm", "base changed while paused");
-      expect(factory.tick("reconcile")).rejects.toThrow(/changed/);
+      expect(factory.tick("reconcile")).rejects.toThrow(
+        /moved from repair base/,
+      );
       expect(messages).toHaveLength(2);
       git("reset", "--hard", base);
       await factory.tick("start", "T-owner");
