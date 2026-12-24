@@ -328,7 +328,7 @@ function options() {
       setup: { type: "string" },
       "setup-timeout-ms": { type: "string" },
       scope: { type: "string", multiple: true },
-      "worker-model": { type: "string", default: "openai/gpt-6.2-sol" },
+      "worker-model": { type: "string", default: "anthropic/claude-opus-5-6" },
       "worker-effort": { type: "string", default: "medium" },
       "light-worker-model": { type: "string" },
       "light-worker-effort": { type: "string", default: "high" },

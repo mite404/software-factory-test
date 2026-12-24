@@ -58,9 +58,9 @@ const modelFamilies = new Map<string, string>([
   ["zhipuai", "zhipuai"],
 ]);
 const defaultReviewerModels = new Map<string, `${string}/${string}`>([
-  ["openai", "openai/gpt-6.2-astra"],
-  ["anthropic", "openai/gpt-6.2-astra"],
-  ["moonshotai", "openai/gpt-6.2-astra"],
+  ["openai", "anthropic/claude-fable-5-2"],
+  ["anthropic", "openai/gpt-6.3-astra"],
+  ["moonshotai", "openai/gpt-6.3-astra"],
 ]);
 
 export type ThreadID = `T-${string}`;
@@ -1872,14 +1872,8 @@ function modelFamily(model: string) {
 }
 
 /** Resolve the native cold reviewer. @throws On unsupported worker families. */
-export function reviewerModel(
-  worker: string,
-  stage?: Review["stage"],
-): `${string}/${string}` {
-  const family = modelFamily(worker);
-  if (stage === "post-landing" && family === "openai")
-    return "anthropic/claude-fable-5-2";
-  const model = defaultReviewerModels.get(family ?? "");
+export function reviewerModel(worker: string): `${string}/${string}` {
+  const model = defaultReviewerModels.get(modelFamily(worker) ?? "");
   if (!model)
     throw new Error(
       "Review requires an OpenAI, Anthropic, or Moonshot AI implementation worker",
@@ -1891,7 +1885,6 @@ export function reviewerModel(
 export function validProviderLimitPolicy(
   value: unknown,
   workerModel: string,
-  stage?: Review["stage"],
 ): value is ProviderLimitPolicy | undefined {
   if (value === undefined) return true;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -1911,7 +1904,7 @@ export function validProviderLimitPolicy(
     reviewerFamily !== undefined &&
     reviewerFamily !== workerFamily &&
     (!defaultReviewerModels.has(workerFamily) ||
-      policy.reviewerModel !== reviewerModel(workerModel, stage)) &&
+      policy.reviewerModel !== reviewerModel(workerModel)) &&
     (policy.workerModel === undefined || model(policy.workerModel))
   );
 }
@@ -2359,24 +2352,11 @@ export function laneHeld(
 }
 
 function pinnedFallback(pin: Record<string, unknown>): boolean {
-  const stage =
-    pin.review === true &&
-    record(pin.scheduledGate ?? {}).reviewStage === "post-landing"
-      ? "post-landing"
-      : undefined;
   return (
-    validProviderLimitPolicy(
-      pin.providerLimit,
-      String(pin.workerModel),
-      stage,
-    ) &&
+    validProviderLimitPolicy(pin.providerLimit, String(pin.workerModel)) &&
     (pin.lightWorker === undefined ||
       (validLightWorker(pin.lightWorker) &&
-        validProviderLimitPolicy(
-          pin.providerLimit,
-          pin.lightWorker.model,
-          stage,
-        )))
+        validProviderLimitPolicy(pin.providerLimit, pin.lightWorker.model)))
   );
 }
 

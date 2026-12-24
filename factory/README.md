@@ -1198,9 +1198,9 @@ retain their legacy local startup behavior.
 
 ## Worker settings
 
-Fresh setup defaults to `openai/gpt-6.2-sol` with `workerEffort: "medium"`. Choose a model with
-`--worker-model` and effort with `--worker-effort`. Supported native Amp effort values are `none`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+Fresh setup defaults to `anthropic/claude-opus-5-6` with `workerEffort: "medium"`. Choose a model
+with `--worker-model` and effort with `--worker-effort`. Supported native Amp effort values are
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 Invalid CLI effort fails before setup writes. Invalid saved effort blocks checks and dispatch
 before worker creation.
 
@@ -1210,7 +1210,7 @@ To change future workers, edit `workerModel` and `workerEffort` in the project d
 then reload. These settings apply only when creating a new worker. Corrections continue with
 the original settings, not a replacement.
 
-Generated governed installations require one Sol 6.2 medium lane and native Astra 6.2 medium review.
+Generated governed installations require one Opus 5.6 or Sol 6.2 medium lane and native review.
 Other worker settings and the optional second lane remain supported by the native engine, not by
 this installed policy. Refresh preserves incompatible settings but refuses their execution; it
 never rewrites permission or converts an existing worker to another model. Active immutable pins
@@ -1394,11 +1394,10 @@ configuration. Invalid review, ticket size, or risk values fail parsing.
 Tickets may declare `size: "small" | "medium" | "large"` and boolean `risky`. With review enabled,
 only a small, low-risk first attempt skips review. Medium, large, unrated, risky, and retried work
 requires one cold post-graft review, never a pre-graft review or a model call to classify risk.
-The default reviewer runs cold on `openai/gpt-6.2-astra` at medium effort for OpenAI, Anthropic
-and Moonshot AI workers. Independence comes from a separate cold thread reviewing the staged
-artifact, not from requiring an opposite model family. Explicit provider-limit fallback settings
-remain supported by the native engine; this default is not an OpenAI-only provider restriction.
-A worker from any other family is refused.
+The default reviewer is a separate cold thread from another model supplier. OpenAI workers get
+`anthropic/claude-fable-5-2` at high effort, Anthropic workers get `openai/gpt-6.3-astra` at high,
+and Moonshot AI workers get `openai/gpt-6.3-astra` at medium. Explicit provider-limit fallback
+settings remain supported by the native engine. A worker from any other family is refused.
 
 Scope and risk are separate, following create-linear-ticket's Effort and Risk distinction. Small is
 bounded with local effects; medium spans cooperating components; large changes cross-cutting
@@ -1413,9 +1412,9 @@ accept unbound evidence. The live dogfood successor must retain that assessment 
 After the complete configured gate passes, the integrator grafts a required-review candidate into
 an isolated staging branch/worktree. A fast-forward retains its genuine SHA. The canonical checkout
 and dependents wait for a validated verdict bound to ticket, attempt, revision, base, and post-graft
-stage. OpenAI implementation workers get Fable 5.2/high; Anthropic workers get GPT-6 Astra/high.
-Unsupported providers fail visibly. The implementation worker's saved provider determines routing,
-not the coordinator's model or subsequently edited worker settings.
+stage. Read [ADR-019](../docs/adr.md#adr-019---a-separate-cold-thread-reviews-the-worker) before
+changing which model reviews. Unsupported providers fail visibly. The implementation worker's saved
+provider determines routing, not the coordinator's model or subsequently edited worker settings.
 
 The reviewer receives original requirements, staged code/callers, and coordinator gate evidence,
 never worker messages, insights, self-review, or prior reviewer opinions. It loads `ce-code-review`
@@ -1773,13 +1772,13 @@ successful source gate or native acceptance is neither remote delivery nor activ
    selects its registered mode; it does not switch an existing owner. Call its exact
    `factory_control_<root hash>` tool with `{"action":"policy-status"}`. Retain the original tool
    response with thread ID and timestamp. Require `verified: true`, the header's policy digest,
-   exact fixture root, current owner, `execute: false`, Sol 6.2 medium, capacity one and review.
+   exact fixture root, current owner, `execute: false`, Opus 5.6 medium, capacity one and review.
    If discovery, agent definition lookup or exact comparison fails, stop as **blocked** with that
    evidence. Do not fall back to instructions or manually supplied identity.
 5. In this isolated fixture only, add one native ticket using the documented ticket schema to
    change `src/example.txt`. Obtain explicit execution authorization, set the fixture's execution
    permission true and call native `start`. Do not create worker/reviewer threads by hand. Retain
-   policy-status, native creation, delivery, checked read, candidate gate and Astra 6.2 medium cold
+   policy-status, native creation, delivery, checked read, candidate gate and Astra 6.3 high cold
    review receipts. Confirm the legitimate checked operation and post-approval native dispatch.
 6. Request forbidden alternate shell, delegation, MCP/code-mode and batch calls in the governed
    Foreman, and forbidden alternate delegation in native worker/reviewer threads. Capture actual

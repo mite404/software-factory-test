@@ -516,6 +516,16 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
     });
     const configPath = join(root, ".factory.json");
     const savedConfig = await readFile(configPath, "utf8");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        ...JSON.parse(savedConfig),
+        workerModel: "anthropic/claude-opus-5-6",
+      }),
+    );
+    expect(
+      JSON.parse(String(await execute({ action: "policy-status" }, ctx))),
+    ).toMatchObject({ verified: true });
     for (const change of [
       { review: false },
       { workerModel: "openai/gpt-6.2-astra" },
@@ -535,7 +545,7 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
         String(await execute({ action: "policy-status" }, ctx)),
       );
       expect(identity).toMatchObject({ verified: false });
-      expect(identity.reason).toContain("one Sol 6.2 medium lane");
+      expect(identity.reason).toContain("one Opus 5.6 or Sol 6.2 medium lane");
       expect(factoryStatus(directory)).toEqual(before);
       expect(factoryEvents(directory)).toEqual(events);
     }
@@ -611,7 +621,7 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
         const refusal = await execute({ action: "start" }, ctx).catch(
           (error: unknown) => String(error),
         );
-        expect(refusal).toContain("one Sol 6.2 medium lane");
+        expect(refusal).toContain("one Opus 5.6 or Sol 6.2 medium lane");
       }
       expect(factoryStatus(directory)).toEqual(saved);
       expect(factoryEvents(directory)).toEqual(savedEvents);
@@ -3666,8 +3676,8 @@ test.each([
         expect(ledger).toEqual([]);
         expect(await readFile(join(root, "src/value"), "utf8")).toBe("old");
         expect(models[1]).toMatchObject({
-          model: "openai/gpt-6.2-astra",
-          reasoningEffort: "medium",
+          model: "anthropic/claude-fable-5-2",
+          reasoningEffort: "high",
           tools: roleTools(root, "reviewer"),
         });
         expect(

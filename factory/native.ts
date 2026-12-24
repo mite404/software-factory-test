@@ -437,19 +437,7 @@ function actionPermissions(raw: Record<string, unknown>) {
   };
 }
 
-function effectiveReviewStage(
-  review: boolean,
-  scheduleGates: boolean,
-  scheduledGate: ReturnType<typeof parseScheduledGate>,
-) {
-  return review && scheduleGates ? scheduledGate?.reviewStage : undefined;
-}
-
-function workerRole(
-  raw: Record<string, unknown>,
-  scheduledGate: ReturnType<typeof parseScheduledGate>,
-  scheduleGates: boolean,
-) {
+function workerRole(raw: Record<string, unknown>) {
   const model = text(raw.workerModel);
   if (!/^[^/]+\/.+$/.test(model)) throw new Error("Expected provider/model");
   const [provider, ...name] = model.split("/");
@@ -460,10 +448,9 @@ function workerRole(
   if (raw.review !== undefined && typeof raw.review !== "boolean")
     throw new Error("Invalid review; expected boolean");
   const review = raw.review === true;
-  const stage = effectiveReviewStage(review, scheduleGates, scheduledGate);
-  if (review) reviewerModel(workerModel, stage);
+  if (review) reviewerModel(workerModel);
   const providerLimit = raw.providerLimit;
-  if (!validProviderLimitPolicy(providerLimit, workerModel, stage))
+  if (!validProviderLimitPolicy(providerLimit, workerModel))
     throw new Error(
       "Invalid providerLimit; expected wait or fallback with a known independent, non-default reviewerModel and optional workerModel",
     );
@@ -473,18 +460,14 @@ function workerRole(
     workerRunner,
     review,
     providerLimit,
-    lightWorker: lightRole(raw, review, stage),
+    lightWorker: lightRole(raw, review),
   };
 }
 
 /** Validate the optional light lane against review and limit policy.
  * @throws When capacity 2 and lightWorker are not set together, or the light worker is invalid.
  */
-export function lightRole(
-  raw: Record<string, unknown>,
-  review: boolean,
-  stage?: Review["stage"],
-) {
+export function lightRole(raw: Record<string, unknown>, review: boolean) {
   if ((raw.capacity === 2) !== (raw.lightWorker !== undefined))
     throw new Error(
       "capacity 2 requires lightWorker, and lightWorker requires capacity 2",
@@ -495,8 +478,8 @@ export function lightRole(
     throw new Error(
       "Invalid lightWorker; expected a known provider/model and a supported effort",
     );
-  if (review) reviewerModel(light.model, stage);
-  if (!validProviderLimitPolicy(raw.providerLimit, light.model, stage))
+  if (review) reviewerModel(light.model);
+  if (!validProviderLimitPolicy(raw.providerLimit, light.model))
     throw new Error(
       "Invalid providerLimit for lightWorker; expected an independent reviewerModel",
     );
@@ -584,7 +567,7 @@ async function validateConfiguration(
     throw new Error("Invalid bookkeeping digest");
   const permissions = actionPermissions(raw);
   const scheduledGate = parseScheduledGate(raw.scheduledGate);
-  const role = workerRole(raw, scheduledGate, permissions.scheduleGates);
+  const role = workerRole(raw);
   const prd = localPath(root, text(raw.prd));
   const tickets = localPath(root, text(raw.tickets));
   const ticketFiles = optionalLocalPath(root, raw.ticketFiles);
@@ -5294,7 +5277,10 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         review.thread = await host.create(
           state.owner!,
           review.model,
-          review.fallback || review.stage === "post-landing"
+          // Only a Moonshot AI worker's first, pre-landing review runs at medium.
+          review.fallback ||
+            review.stage === "post-landing" ||
+            !run.workerModel?.startsWith("moonshotai/")
             ? "high"
             : "medium",
           "reviewer",
@@ -6503,7 +6489,7 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
           stage: "post-landing",
           gateId: gate.id,
           worktree: join(directory, "staging", stem),
-          model: reviewerModel(run.workerModel!, "post-landing"),
+          model: reviewerModel(run.workerModel!),
           log: fullLog(gate.id),
           executor: run.executor ?? "local",
           command: pin.verify,

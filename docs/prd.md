@@ -50,7 +50,7 @@ only part of one. Evidence and trial limitations remain in [workflow-trials.md](
 - F13: Evidence-based effectiveness, scorecards, and spending reports remain planned.
 
 Automated discovery, scheduled full gates, and the complete backup, restore, and retirement loop
-remain outstanding. Implementation workers currently use Sol 6.2 at medium effort, one at a time.
+remain outstanding. Implementation workers currently use Opus 5.6 at medium effort, one at a time.
 Luna remains available for inexpensive workflow fixtures. The reusable Foreman prompt is documented
 in [factory/config/agents/foreman/agent.md](../factory/config/agents/foreman/agent.md), not
 installed automatically as an agent mode.
@@ -183,7 +183,8 @@ Record affected consumers/shared contracts and the safety fact verification must
 Prepare the integration candidate in an isolated staging worktree. Withhold canonical acceptance
 and dependent dispatch until any required review passes. The reviewer uses the implementation
 worker's opposite provider at high effort: OpenAI author to Fable 5.2, Anthropic author to
-GPT-6 Astra.
+GPT-6.3 Astra. See
+[ADR-019](adr.md#adr-019---a-separate-cold-thread-reviews-the-worker).
 Give it requirements and exact artifacts, never worker context, rationale, or self-review. Findings
 return to the same worker; changed revisions rerun gates and receive a fresh required review.
 The local native review/rejection/repair loop passed [trial 9](workflow-trials.md). Scheduled
@@ -603,7 +604,7 @@ reopen it.
 ## Open decisions
 
 - Production model and effort selections, and the evidence needed to escalate a worker. Current
-  implementation workers use Sol 6.2 at medium effort; this does not settle production policy.
+  implementation workers use Opus 5.6 at medium effort; this does not settle production policy.
 - Recovery cadence and discovery cooldown. Fifteen minutes and one hour respectively are proposals,
   not configured schedules.
 - Final bug-rating thresholds beyond the current fixture rubric.
