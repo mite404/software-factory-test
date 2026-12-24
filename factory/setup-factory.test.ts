@@ -430,7 +430,7 @@ test("refresh rebuilds only the adapter in two repositories", async () => {
       const config = join(root, ".factory.json");
       const saved = await Bun.file(config).json();
       expect(saved).toMatchObject({
-        workerModel: "openai/gpt-6.2-sol",
+        workerModel: "anthropic/claude-opus-5-6",
         workerEffort: "medium",
         orchestratorModel: "openai/gpt-6.2-sol",
       });

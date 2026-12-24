@@ -10622,7 +10622,7 @@ test("setup preserves application files and disabled configuration across two re
       expect(install.status).toBe(0);
       const configPath = join(root, ".factory.json");
       const config = await Bun.file(configPath).json();
-      expect(config.workerModel).toBe("openai/gpt-6.2-sol");
+      expect(config.workerModel).toBe("anthropic/claude-opus-5-6");
       expect(config.workerEffort).toBe("medium");
       expect(config.permissions).toEqual({
         execute: false,
@@ -10909,7 +10909,7 @@ test.each(["high", undefined])(
       expect(settings).toEqual([
         [
           "T-owner",
-          "openai/gpt-6.2-sol",
+          "anthropic/claude-opus-5-6",
           effort,
           undefined,
           effort === undefined
@@ -11096,7 +11096,7 @@ test.each(["high", undefined])(
       expect(settings).toEqual(
         Array.from({ length: 3 }, () => [
           "T-owner",
-          "openai/gpt-6.2-sol",
+          "anthropic/claude-opus-5-6",
           effort,
           undefined,
           effort === undefined

@@ -423,15 +423,21 @@ const activities = {
   DashboardSnapshot["tasks"][number]["activity"]
 >;
 
+// The default worker, and the earlier Sol default so installed factories keep running.
+const governedWorkers = new Set([
+  "anthropic/claude-opus-5-6",
+  "openai/gpt-6.2-sol",
+]);
+
 function retainedLaneDigest(run: Run) {
   const checkpoint = runCheckpoint(run)!;
   if (
     checkpoint.lane === "light" ||
     ("workerModel" in checkpoint &&
       checkpoint.workerModel &&
-      checkpoint.workerModel !== "openai/gpt-6.2-sol")
+      !governedWorkers.has(checkpoint.workerModel))
   )
-    throw new Error("Retained worker does not match the governed Sol lane");
+    throw new Error("Retained worker does not match a governed lane");
   const digest = checkpoint.definition ?? run.definition;
   if ("thread" in checkpoint && checkpoint.thread && !digest)
     throw new Error("Retained lane identity is unavailable");
@@ -455,7 +461,7 @@ function requireGovernedLanes(
   if (
     pins.some(
       (pin) =>
-        pin.workerModel !== "openai/gpt-6.2-sol" ||
+        !governedWorkers.has(pin.workerModel) ||
         pin.workerEffort !== "medium" ||
         pin.lightWorker ||
         !pin.review ||
@@ -463,7 +469,7 @@ function requireGovernedLanes(
     )
   )
     throw new Error(
-      "Governed execution requires one Sol 6.2 medium lane and native review",
+      "Governed execution requires one Opus 5.6 or Sol 6.2 medium lane and native review",
     );
 }
 
