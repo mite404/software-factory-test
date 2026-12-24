@@ -1334,5 +1334,18 @@ export default function registerFactory(
       }
       return factory.tick("reconcile");
     })
-    .catch((error) => amp.logger.log("factory recovery failed", String(error)));
+    .catch((error) => {
+      // Amp answers thread.agent() only for a thread connected to this process, so a load
+      // usually cannot identify the owner. The owner's next connected turn reconciles instead.
+      const waiting =
+        /thread\.agent is (only available for connected threads|not available - no active thread)/.test(
+          String(error),
+        );
+      amp.logger.log(
+        waiting
+          ? "factory recovery pending connected owner turn"
+          : "factory recovery failed",
+        String(error),
+      );
+    });
 }

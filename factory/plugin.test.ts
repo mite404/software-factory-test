@@ -315,7 +315,8 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
     mode: "medium",
   };
   let start!: (event: unknown, ctx: unknown) => Promise<unknown>;
-  let recovery = Promise.withResolvers<void>();
+  let unavailable = "identity unavailable";
+  let recovery = Promise.withResolvers<string>();
   const ctx = {
     thread: { id: "T-owner" },
     tools: watchdogFixture().tools,
@@ -325,7 +326,8 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
       {
         logger: {
           log(message: string) {
-            if (message === "factory recovery failed") recovery.resolve();
+            if (message.startsWith("factory recovery"))
+              recovery.resolve(message);
           },
         },
         createAgent(config: CreateAgentConfig) {
@@ -356,7 +358,7 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
           get() {
             return {
               async agent() {
-                if (!actual) throw new Error("identity unavailable");
+                if (!actual) throw new Error(unavailable);
                 return { definition: actual };
               },
             };
@@ -415,7 +417,7 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
     const before = factoryStatus(directory);
     const events = factoryEvents(directory);
     load();
-    await recovery.promise;
+    expect(await recovery.promise).toBe("factory recovery failed");
     for (const identity of [
       actual,
       undefined,
@@ -455,11 +457,31 @@ test("installed policy refuses legacy, unknown and mismatched owners across reco
       expect(factoryStatus(directory)).toEqual(before);
       expect(factoryEvents(directory)).toEqual(events);
     }
+    actual = undefined;
+    for (const [reason, logged] of [
+      [
+        "thread.agent is only available for connected threads",
+        "factory recovery pending connected owner turn",
+      ],
+      [
+        "thread.agent is not available - no active thread",
+        "factory recovery pending connected owner turn",
+      ],
+      ["identity unavailable", "factory recovery failed"],
+    ] as const) {
+      dispose();
+      unavailable = reason;
+      recovery = Promise.withResolvers<string>();
+      load();
+      expect(await recovery.promise).toBe(logged);
+      expect(factoryStatus(directory)).toEqual(before);
+      expect(factoryEvents(directory)).toEqual(events);
+    }
     dispose();
     actual = { kind: "builtin-agent", mode: "medium" };
-    recovery = Promise.withResolvers<void>();
+    recovery = Promise.withResolvers<string>();
     load();
-    await recovery.promise;
+    expect(await recovery.promise).toBe("factory recovery failed");
     const takeover = await execute(
       { action: "handoff", owner: "T-owner", decision: "replace legacy owner" },
       { ...ctx, thread: { ...ctx.thread, id: "T-replacement" } },
