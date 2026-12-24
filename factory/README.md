@@ -933,6 +933,9 @@ their normal gates without watchdog effects. Runner creation still returns contr
 the thread. Its deferred continuation cannot use the finished tool context for status or watchdog
 calls; the next connected owner turn performs those effects. This does not change creation deferral
 or the exact-incident `retry-create` path. No global scheduler or hosted monitor is installed.
+Amp identifies a thread's agent only in a process connected to that thread. A plugin load without
+the owner connected therefore logs `factory recovery pending connected owner turn` and reconciles
+nothing until that turn. `factory recovery failed` means any other recovery error.
 Legacy SQLite opens unchanged; monitor metadata is added transactionally on the first connected
 lifecycle effect without changing existing definition pins or incident IDs.
 
