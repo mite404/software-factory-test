@@ -168,8 +168,8 @@ Coordinator gate evidence: ${review.command} passed for revision ${review.revisi
 ${review.landingOnly ? "This was the landing check only. Full verification has not run.\n" : ""}Stress-test correctness, root causes, structural integrity, verification, complexity and security.
 Follow call chains and cite concrete locations and evidence. Distinguish bugs from preference.
 Severity decides whether work can land, so judge it by effect, not by how easy the fix is:
-- critical: a requirement is unmet or contradicted, the change does something the requirements exclude, or it causes wrong results, data loss, a security hole or a broken existing behavior. If you cannot tell whether a requirement is met, use critical.
-- warning: a real defect that leaves every requirement met and causes none of the above.
+- critical: in ordinary use, the change fails something the requirements ask for, does something they exclude, or breaks existing behavior; or a likely path loses data, opens a security hole or spends money without approval. The evidence must name the requirement or behavior and the ordinary steps that reach the failure. If it cannot, use warning.
+- warning: any other real defect, such as one that needs unusual input or timing, a gap in a check that otherwise works, or missing tests or proof.
 - nit: a minor improvement.
 Do not force findings, pad nits, or block on unsupported style opinions. An empty review is valid.
 Do not read worker threads, worker reports, self-reviews, or other reviewer opinions.
