@@ -6369,13 +6369,14 @@ Work only in your worktree ${run.worktree}. Ticket ${task.id}: ${task.brief}\nAl
         const review = run.review;
         const evidence = review?.evidence;
         if (!evidence) return;
-        const verdict = parseReviewVerdict(ticket, review, evidence);
-        if (!verdict) return;
+        if (!parseReviewVerdict(ticket, review, evidence)) return;
         const proof = persistence!
           .proof(ticket, run.attempt!, run.revision)
           .filter((row) => row.definition === run.definition);
-        if (proofDigest(proof, ["review"], verdict.kind, sha256(evidence)))
-          return verdict.kind;
+        // Use the recorded outcome: a verdict saved under an older rule keeps its result.
+        return (["pass", "issues"] as const).find((kind) =>
+          proofDigest(proof, ["review"], kind, sha256(evidence)),
+        );
       }
 
       async function settleFullVerification(
