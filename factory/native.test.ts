@@ -6496,18 +6496,15 @@ test("slow dashboard readers retain cold review decisions through repair and res
           revision,
           base,
           stage,
-          kind: attempt === 3 ? "pass" : "issues",
-          findings:
-            attempt === 3
-              ? []
-              : [
-                  {
-                    severity: "warning",
-                    location: "src/value:1",
-                    evidence: "PRIVATE-REPLAY-CANARY",
-                    correction: "Repair fixture candidate",
-                  },
-                ],
+          kind: "issues",
+          findings: [
+            {
+              severity: "warning",
+              location: "src/value:1",
+              evidence: "PRIVATE-REPLAY-CANARY",
+              correction: "Repair fixture candidate",
+            },
+          ],
         }),
       );
       const settled = (await engine.tick("reconcile")).runs.A!;

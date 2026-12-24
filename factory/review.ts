@@ -82,7 +82,13 @@ function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-/** Validate verdict bytes against the enclosing ticket and exact review assignment. */
+// Any finding rejects these attempts. Later ones reject only on a critical finding.
+const strictReviewAttempts = 2;
+
+/**
+ * Validate verdict bytes against the enclosing ticket and exact review assignment.
+ * After the strict attempts, findings without a critical one pass and stay in the evidence.
+ */
 export function parseReviewVerdict(
   ticket: string,
   review: Review,
@@ -113,11 +119,20 @@ export function parseReviewVerdict(
             nonempty(item[key]),
           )
         );
-      }) ||
-      (kind === "pass" ? findings.length !== 0 : findings.length === 0)
+      })
     )
       return null;
-    return { kind, evidence: JSON.stringify(row) };
+    const passes =
+      findings.length === 0 ||
+      (review.attempt > strictReviewAttempts &&
+        findings.every(({ severity }) => severity !== "critical"));
+    if (kind === "pass" ? !passes : findings.length === 0) return null;
+    // The evidence records the outcome decided here, so later readers never re-derive it.
+    const outcome = passes ? ("pass" as const) : ("issues" as const);
+    return {
+      kind: outcome,
+      evidence: JSON.stringify({ ...row, kind: outcome }),
+    };
   } catch {
     return null;
   }
@@ -152,6 +167,10 @@ Requirements: ${requirements}
 Coordinator gate evidence: ${review.command} passed for revision ${review.revision}; log ${review.log}.
 ${review.landingOnly ? "This was the landing check only. Full verification has not run.\n" : ""}Stress-test correctness, root causes, structural integrity, verification, complexity and security.
 Follow call chains and cite concrete locations and evidence. Distinguish bugs from preference.
+Severity decides whether work can land, so judge it by effect, not by how easy the fix is:
+- critical: in ordinary use, the change fails something the requirements ask for, does something they exclude, or breaks existing behavior; or a likely path loses data, opens a security hole or spends money without approval. The evidence must name the requirement or behavior and the ordinary steps that reach the failure. If it cannot, use warning.
+- warning: any other real defect, such as one that needs unusual input or timing, a gap in a check that otherwise works, or missing tests or proof.
+- nit: a minor improvement.
 Do not force findings, pad nits, or block on unsupported style opinions. An empty review is valid.
 Do not read worker threads, worker reports, self-reviews, or other reviewer opinions.
 Do not edit code, commit, delegate, push, deploy or control the factory.

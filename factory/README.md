@@ -1425,6 +1425,17 @@ Its only permitted write is its JSON verdict report. Findings require severity, 
 concrete evidence, and an actionable correction; empty findings can pass. Narrative text and idle
 state cannot approve a candidate.
 
+Any finding rejects attempts one and two. From attempt three, only a `critical` finding rejects;
+warnings and nits no longer do. The reviewer is told to use `critical` when ordinary use fails a
+requirement, does excluded work or breaks existing behavior, or when a likely path loses data, opens
+a security hole or spends money without approval. It must name the requirement and the steps that
+reach the failure, or use `warning`. Rare inputs, rare timing and missing tests are warnings. So
+work that does not match its ticket still returns to the worker, and a rejection at attempt four or
+later parks it and alerts the operator.
+A verdict that passes this way is recorded with `kind: "pass"` and keeps its findings in the
+`review-verdict` event. The reviewer's own file is not changed. Earlier verdicts keep the outcome
+they were recorded with. The factory does not create follow-up tickets; the Foreman reports them.
+
 Review identity, delivery, verdict evidence, and events live in the existing SQLite run state.
 The dashboard's existing title, thread, revision, and activity fields project the pending review.
 Reloads reattach reviewers without replacements. Unknown creation or inconclusive delivery stays

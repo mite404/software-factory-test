@@ -269,7 +269,8 @@ function verdict(raw: Record<string, unknown>, at: string): Finding[] | null {
     !["issues", "pass"].includes(String(raw.kind))
   )
     return null;
-  if ((raw.kind === "pass") !== (raw.findings.length === 0)) return null;
+  // A pass can carry warnings and nits from a late attempt; they still count as mistakes.
+  if (raw.kind === "issues" && raw.findings.length === 0) return null;
   const result: Finding[] = [];
   for (const value of raw.findings) {
     const item = findingText(value);

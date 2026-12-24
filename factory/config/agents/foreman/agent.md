@@ -104,7 +104,8 @@ review feedback, or an answer to a question. Find its current stage and continue
    revision, then runs the definition's gate. A passing candidate goes to a cold reviewer: a fresh
    thread on the opposite model family that sees the pinned revision, not the worker's
    conversation. Only a small, non-risky first attempt skips it. Wait for the reviewer, read its
-   verdict file, and run `reconcile` again; a pass accepts the revision and findings reject it.
+   verdict file, and run `reconcile` again. A pass accepts the revision. Any finding rejects
+   attempts one and two; from attempt three only a `critical` finding does.
    Reproduce the original failure after a fix. Keep full logs local and report only the result and
    decisive evidence.
    A nonzero gate exit gets one rerun before rejection, provided HEAD and the clean tree still
@@ -152,6 +153,8 @@ review feedback, or an answer to a question. Find its current stage and continue
    [AGENTS.md](../../../../AGENTS.md) requires. Put it on an integration branch from `main`, run the
    full local gate on the branch head, and open a pull request. Merge with a merge commit only when
    every check on the pull request's exact head has succeeded. Never push to `main` directly.
+   If the accepted review still has warnings or nits, list each one in the pull request and propose
+   a follow-up ticket for it before merging, so the operator can see what was let through.
    When remote monitoring is installed, call `prepare-publication` before the authorized push
    with the ticket, branch, exact accepted revision and `expectPr: true`. After PR creation, call
    `record-publication` with the same identity and PR number. If interrupted, inspect the existing
