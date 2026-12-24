@@ -201,6 +201,9 @@ async function repairRequest(
   saved: State,
   ctx: PluginToolContext,
   root: string,
+  check: (
+    request: NonNullable<ReturnType<typeof repairInput>>,
+  ) => Promise<void>,
 ) {
   const request = repairInput(input);
   if (input.action !== "resume" || !request) return request;
@@ -209,6 +212,8 @@ async function repairRequest(
   if (!incident || incident.attempt < repairAttemptCap) return request;
   if (incident.id !== request.incident || incident.owner !== ctx.thread.id)
     throw new Error("Resume requires the exact current stop incident");
+  // Never ask a person to approve a resume that would then be refused.
+  await check(request);
   request.humanConfirmation = await confirmRepair(root, incident, ctx);
   return request;
 }
@@ -1202,7 +1207,9 @@ export default function registerFactory(
       if (!action) throw new Error("Unknown action");
       const saved = factoryStatus(factory.directory);
       const tools = connectedTools(action, saved, ctx);
-      const request = await repairRequest(input, saved, ctx, root);
+      const request = await repairRequest(input, saved, ctx, root, (repair) =>
+        factory.checkResume(repair, (id) => observe(id, tools)),
+      );
       let connected = true;
       const duringCall = (bridge: PluginTools | undefined) =>
         bridge && {

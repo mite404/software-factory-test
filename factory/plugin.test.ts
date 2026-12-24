@@ -1211,6 +1211,28 @@ function changeResumeState(state: State, outcome: string, descendant: string) {
   if (outcome === "base") run.repair.base = run.incident!.base = descendant;
 }
 
+// Each blocker is fixable, so the same incident reaches the dialog once it clears.
+async function refuseBlockedResume(
+  resume: () => Promise<unknown>,
+  root: string,
+  worktree: string,
+  setWorker: (state: string) => void,
+) {
+  for (const [path, blocker] of [
+    [root, "Integration checkout has uncommitted changes"],
+    [worktree, "Worker worktree has uncommitted changes"],
+  ] as const) {
+    await writeFile(join(path, "dirty"), "uncommitted");
+    expect(await resume().catch(String)).toContain(blocker);
+    await rm(join(path, "dirty"));
+  }
+  setWorker("running");
+  expect(await resume().catch(String)).toContain(
+    "Original worker must be observed idle",
+  );
+  setWorker("idle");
+}
+
 test("capped resume uses the human dialog, revalidates pending bindings and consumes once across restart", async () => {
   const root = await mkdtemp(join(tmpdir(), "factory-human-resume-"));
   const directory = join(root, ".git/factory");
@@ -1222,6 +1244,7 @@ test("capped resume uses the human dialog, revalidates pending bindings and cons
   ) => Promise<unknown>;
   let effects = 0;
   let coordinators = 0;
+  let workerState = "idle";
   try {
     git(root, "init", "-q");
     git(root, "config", "user.name", "Fixture");
@@ -1259,7 +1282,7 @@ test("capped resume uses the human dialog, revalidates pending bindings and cons
               return {
                 state: {
                   async get() {
-                    return "idle";
+                    return workerState;
                   },
                   subscribe() {
                     return { unsubscribe() {} };
@@ -1389,6 +1412,16 @@ test("capped resume uses the human dialog, revalidates pending bindings and cons
         approved: true,
         requireHuman: false,
       };
+      if (outcome === "denied") {
+        await refuseBlockedResume(
+          () => execute(request, ctx),
+          root,
+          worktree,
+          (state) => (workerState = state),
+        );
+        expect(dialog).toBeUndefined();
+        expect(factoryStatus(directory)).toEqual(before);
+      }
       const count = coordinators;
       const pending = execute(request, ctx);
       await shown;
