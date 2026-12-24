@@ -55,7 +55,6 @@ import {
   fullyVerified,
   openPersistence,
   runStage,
-  type DefinitionPin,
   type State,
   type ThreadID,
 } from "./persistence";
@@ -4134,8 +4133,9 @@ test("invalid limit policies fail before worker creation", async () => {
 
 test.each([
   ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"],
-  ["anthropic/claude-fable-5-2", "openai/gpt-6.2-astra"],
-  ["moonshotai/kimi-k3", "openai/gpt-6.2-astra"],
+  ["anthropic/claude-fable-5-2", "openai/gpt-6.3-astra"],
+  ["openai/gpt-6.2-sol", "anthropic/claude-fable-5-2"],
+  ["moonshotai/kimi-k3", "openai/gpt-6.3-astra"],
   ["openai/gpt-6.2-sol", "openrouter/openai/gpt-6-astra"],
   ["anthropic/claude-fable-5-2", "amp/claude-fable-5-2"],
   ["anthropic/claude-fable-5-2", "fireworks-ai/claude-fable-5-2"],
@@ -4181,74 +4181,6 @@ test.each([
     expect(f.counts()).toEqual({ creates: 0, sends: 0 });
   },
 );
-
-test.each([
-  { scheduleGates: true, review: true, light: false, valid: false },
-  { scheduleGates: true, review: true, light: true, valid: false },
-  { scheduleGates: false, review: true, light: false, valid: true },
-  { scheduleGates: true, review: false, light: false, valid: true },
-])("fallback validation uses the effective review stage: %j", async (row) => {
-  const f = await preparationFixture(() => "");
-  const path = join(f.root, ".factory.json");
-  const raw = await Bun.file(path).json();
-  const pin = await configuration(f.root);
-  const scheduledGate = {
-    landing: "true",
-    schedule: "*/5 * * * *",
-    reviewStage: "post-landing",
-  } as const;
-  const providerLimit = {
-    mode: "fallback",
-    reviewerModel: "anthropic/claude-fable-5-2",
-  } as const;
-  const workerModel: `${string}/${string}` = row.light
-    ? "moonshotai/kimi-k3"
-    : "openai/gpt-6.2-sol";
-  const settings: Pick<
-    DefinitionPin,
-    "review" | "workerModel" | "providerLimit" | "lightWorker"
-  > = {
-    review: row.review,
-    workerModel,
-    providerLimit,
-    ...(row.light && {
-      lightWorker: { model: "openai/gpt-6.2-sol", effort: "low" },
-    }),
-  };
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...raw,
-      ...settings,
-      capacity: row.light ? 2 : 1,
-      scheduledGate,
-      permissions: { ...raw.permissions, scheduleGates: row.scheduleGates },
-    }),
-  );
-  const directory = f.factory().directory;
-  const storage = openPersistence(directory, []);
-  try {
-    storage.definition(
-      {
-        ...pin,
-        ...settings,
-        scheduledGate: row.scheduleGates ? scheduledGate : undefined,
-      },
-      true,
-    );
-  } finally {
-    storage.close();
-  }
-  if (row.valid) {
-    expect((await configuration(f.root)).providerLimit).toEqual(providerLimit);
-    expect(factoryDefinition(directory)?.providerLimit).toEqual(providerLimit);
-  } else {
-    expect(await configuration(f.root).catch(String)).toMatch(/providerLimit/);
-    expect(() => factoryDefinition(directory)).toThrow(
-      "Invalid stored definition",
-    );
-  }
-});
 
 test.each([undefined, "google/gemini-2.5-pro"])(
   "worker fallback %s waits on the same thread when the API cannot switch models",

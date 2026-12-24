@@ -252,7 +252,7 @@ test.each([
         thread: "T-3",
         delivery: "sent",
         fallback: {
-          model: "openai/gpt-6.2-astra",
+          model: "anthropic/claude-fable-5-2",
           thread: "T-2",
           reason: "Kimi usage limit",
         },
@@ -273,8 +273,8 @@ test.each([
           executor: "local",
         },
         {
-          model: "openai/gpt-6.2-astra",
-          effort: "medium",
+          model: "anthropic/claude-fable-5-2",
+          effort: "high",
           role: "reviewer",
           executor: "local",
         },
@@ -350,7 +350,7 @@ test.each([undefined, { mode: "wait" } as const])(
         kind: "running",
         thread: "T-1",
         workerModel: "openai/gpt-6.2-sol",
-        review: { thread: "T-2", model: "openai/gpt-6.2-astra" },
+        review: { thread: "T-2", model: "anthropic/claude-fable-5-2" },
         incident: {
           reason: "provider-limit",
           recovery: "wait",
@@ -400,7 +400,7 @@ test.each([
       expect((await f.review()).model).toBe(
         policy?.mode === "fallback"
           ? "anthropic/claude-sonnet-4-6"
-          : "openai/gpt-6.2-astra",
+          : "anthropic/claude-fable-5-2",
       );
       expect(f.settings).toHaveLength(policy?.mode === "fallback" ? 3 : 2);
     } finally {
@@ -635,12 +635,12 @@ test("review requirements keep the dispatched brief across queue edits and reloa
 });
 
 test.each([
-  ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"],
-  ["anthropic/claude-opus-5-5", "openai/gpt-6.2-astra"],
-  ["moonshotai/kimi-k3", "openai/gpt-6.2-astra"],
+  ["openai/gpt-6.2-sol", "anthropic/claude-fable-5-2", "high"],
+  ["anthropic/claude-opus-5-6", "openai/gpt-6.3-astra", "high"],
+  ["moonshotai/kimi-k3", "openai/gpt-6.3-astra", "medium"],
 ] as const)(
-  "cold post-graft review returns issues to %s owner",
-  async (worker, reviewer) => {
+  "cold post-graft review returns issues to %s owner (%s at %s)",
+  async (worker, reviewer, effort) => {
     const f = await fixture({}, worker);
     try {
       await f.submit(1);
@@ -651,7 +651,7 @@ test.each([
       expect(f.settings[1]).toEqual([
         "T-owner",
         reviewer,
-        "medium",
+        effort,
         "reviewer",
         "local",
       ]);

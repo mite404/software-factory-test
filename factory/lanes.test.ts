@@ -616,13 +616,13 @@ test("a rebased candidate is reviewed at the rebased revision by its saved worke
     expect(rebased).toMatchObject({
       workerModel: "anthropic/claude-sonnet-5-5",
       base: target,
-      review: { base: target, model: "openai/gpt-6.2-astra" },
+      review: { base: target, model: "openai/gpt-6.3-astra" },
     });
     expect(git(f.root, "rev-parse", `${rebased.review.revision}^`)).toBe(
       target,
     );
     expect((await f.gates()).at(-1)).toBe(rebased.review.revision);
-    expect(review.review.model).toBe("openai/gpt-6.2-astra");
+    expect(review.review.model).toBe("anthropic/claude-fable-5-2");
   } finally {
     await f.close();
   }

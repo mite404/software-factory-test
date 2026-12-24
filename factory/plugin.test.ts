@@ -3666,8 +3666,8 @@ test.each([
         expect(ledger).toEqual([]);
         expect(await readFile(join(root, "src/value"), "utf8")).toBe("old");
         expect(models[1]).toMatchObject({
-          model: "openai/gpt-6.2-astra",
-          reasoningEffort: "medium",
+          model: "anthropic/claude-fable-5-2",
+          reasoningEffort: "high",
           tools: roleTools(root, "reviewer"),
         });
         expect(

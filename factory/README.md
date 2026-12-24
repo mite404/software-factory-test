@@ -1394,11 +1394,10 @@ configuration. Invalid review, ticket size, or risk values fail parsing.
 Tickets may declare `size: "small" | "medium" | "large"` and boolean `risky`. With review enabled,
 only a small, low-risk first attempt skips review. Medium, large, unrated, risky, and retried work
 requires one cold post-graft review, never a pre-graft review or a model call to classify risk.
-The default reviewer runs cold on `openai/gpt-6.2-astra` at medium effort for OpenAI, Anthropic
-and Moonshot AI workers. Independence comes from a separate cold thread reviewing the staged
-artifact, not from requiring an opposite model family. Explicit provider-limit fallback settings
-remain supported by the native engine; this default is not an OpenAI-only provider restriction.
-A worker from any other family is refused.
+The default reviewer is a separate cold thread from another model supplier. OpenAI workers get
+`anthropic/claude-fable-5-2` at high effort, Anthropic workers get `openai/gpt-6.3-astra` at high,
+and Moonshot AI workers get `openai/gpt-6.3-astra` at medium. Explicit provider-limit fallback
+settings remain supported by the native engine. A worker from any other family is refused.
 
 Scope and risk are separate, following create-linear-ticket's Effort and Risk distinction. Small is
 bounded with local effects; medium spans cooperating components; large changes cross-cutting
