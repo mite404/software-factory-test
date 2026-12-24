@@ -3,7 +3,9 @@
 Factory decisions and trade-offs, oldest first. Preserve each record; append a dated amendment or
 a new superseding record when a decision changes. Accepted means chosen, not implemented. Add dated
 implementation commit links when verified code lands; never infer implementation from a docs commit.
-These decisions are recorded on 2026-11-13 from the factory discussion and trials.
+ADR-001 to ADR-016 were recorded on 2026-11-13 from the factory discussion and trials. ADR-017 to
+ADR-019 were recorded on 2026-12-24 from pull requests #125 to #128, the factory README and the
+operator's earlier instructions.
 
 ## ADR-001 - One execution thread owns one ticket
 
@@ -11,6 +13,12 @@ These decisions are recorded on 2026-11-13 from the factory discussion and trial
 Keep implementation, debugging, review, and verification together until a ticket settles. Rejections
 return to the same worker. Rejected: one ever-growing implementation thread or a new thread on every
 retry. This preserves local debugging context but requires durable ticket-to-thread ownership.
+
+2026-12-24 - Implemented in part
+([`11e6081`](https://github.com/mite404/software-factory-test/commit/11e6081),
+[`9b33d81`](https://github.com/mite404/software-factory-test/commit/9b33d81)). Corrections return to
+the saved worker thread and worktree. Review differs from the text above: it runs in a separate cold
+thread. Executor reconnection and cross-orb ownership are not proven.
 
 ## ADR-002 - The stronger orchestrator owns discovery and stories
 
@@ -28,6 +36,14 @@ missed progress; it is not the main loop. Rejected: reminder threads and model-i
 or duplicate checks. The cost is explicit state transitions and remote-creation reconciliation.
 No schedule or missing configuration silently grants permission to discover new work.
 
+2026-12-24 - Implemented in part
+([`11e6081`](https://github.com/mite404/software-factory-test/commit/11e6081),
+[`8475d2e`](https://github.com/mite404/software-factory-test/commit/8475d2e)). Thread state changes
+and the owner's turns trigger reconciliation, and an owned Amp schedule backs them up. The schedule
+wakes every minute while work can start or needs stall checks, so it is more than a rare fallback.
+Schedule changes, operator alerts and some thread creation wait for a connected owner turn. Waking a
+sleeping orb and real alert delivery are not proven live.
+
 ## ADR-004 - Durable records carry context between tickets
 
 2026-11-13 - Accepted. Automatic insight routing pending.
@@ -42,6 +58,14 @@ discoveries to affected workers.
 Require revision-bound acceptance evidence before completion. Reject `agent.end` and final prose as
 proof: `action-checks.ts` can request continuation, and plugin handler order is undefined. This adds
 verification bookkeeping but prevents stale or unfinished work from releasing dependent tickets.
+
+2026-12-24 - Implemented
+([`9b33d81`](https://github.com/mite404/software-factory-test/commit/9b33d81),
+[`20f25b2`](https://github.com/mite404/software-factory-test/commit/20f25b2)). Native acceptance
+needs intact gate and, when required, review records for the exact attempt and revision. Exceptions:
+`record-landing` marks operator-approved work done without that evidence, and tickets accepted
+before evidence records existed stay done. With `scheduledGate` on, a revision lands before the full
+check, but acceptance and dependents still wait for it.
 
 ## ADR-006 - Separate evidence extraction from bug-rating rules
 
@@ -183,3 +207,57 @@ Rejected: a single factory health score, PR/test counts as quality, missing chec
 and copying the reference dashboard's aesthetics. Source correlation and versioned metric
 definitions add storage and maintenance but make changes in reported effectiveness explainable.
 Scoring and reporting do not authorize extra model calls or policy changes. See R16 and F13.
+
+## ADR-017 - Spend orb time and wakes only when work can move
+
+2026-12-23 - Accepted. The operator asked for the orb fix, raised its cost and approved stopping the
+watchdog and the single wake. An agent chose the time limits and the `last-run-failed` recovery.
+Hold an Amp keep-alive lease only while a ticket can move without the operator. Release it after two
+hours without a stage change during active work, 30 minutes otherwise, and while paused, finished,
+parked or waiting on a provider limit. Clear the watchdog once only the operator can act. After a
+provider limit, schedule one wake a minute past the reset (30 minutes assumed if none is given),
+record it before sending and never retry. Rejected: an always-awake orb and polling. The orb can
+sleep while waiting for a person, a lost wake is not repeated, and there is no daily spending cap.
+
+2026-12-23 - Implemented
+([`b2d851e`](https://github.com/mite404/software-factory-test/commit/b2d851e),
+[`703e665`](https://github.com/mite404/software-factory-test/commit/703e665),
+[`b007832`](https://github.com/mite404/software-factory-test/commit/b007832)). Retaking the lease
+after a crash, the `last-run-failed` recovery and a wake of a sleeping orb are not proven live.
+
+## ADR-018 - From attempt three, only critical findings reject
+
+2026-12-24 - Accepted. The operator wants unattended progress that stops for work that does not
+match its ticket, and asked for a reviewer trial before merge. An agent wrote the wording and chose
+to make recorded outcomes final.
+Any finding rejects attempts one and two. Later, only `critical` rejects. Critical means ordinary
+use fails a requirement, does excluded work or breaks behavior, or a likely path loses data, opens a
+security hole or spends without approval; its evidence names the requirement and the steps. Save the
+settled outcome with its findings and never recompute it under a newer rule. Rejected: blocking
+every later attempt on warnings. Known warnings can land, a mislabelled serious problem can too, and
+a recorded pass can carry findings. Follow-up tickets depend on the Foreman prompt, not code.
+
+2026-12-24 - Implemented
+([`1b954b4`](https://github.com/mite404/software-factory-test/commit/1b954b4),
+[`8853868`](https://github.com/mite404/software-factory-test/commit/8853868)). The final wording ran
+once on each of six trial cases. No live ticket is confirmed to have passed this way.
+
+## ADR-019 - A separate cold thread reviews the worker
+
+2026-11-26 - Accepted.
+A fresh thread that never sees the worker's conversation reviews the candidate, and the worker keeps
+the ticket. This replaces ADR-001's "keep review together". Prefer a reviewer from another model
+supplier. To save tokens the operator accepted an OpenAI reviewer for OpenAI workers, and still
+wants the other supplier for more serious work. Do not read the current default as dropping that
+preference.
+
+2026-12-24 - Amended by the operator. For now the default worker is Claude Opus 5.6 at medium
+effort and the Foreman stays on Sol at medium. OpenAI workers are reviewed by Claude Fable 5.2 and
+Claude workers by GPT-6.3 Astra, both at high effort, which ends the token-saving exception above.
+Moonshot AI workers are reviewed by GPT-6.3 Astra at medium. Generated installs also still accept a
+Sol 6.2 medium worker so existing factories keep running; an agent chose that.
+
+2026-12-24 - Implemented
+([`2ad0ba4`](https://github.com/mite404/software-factory-test/commit/2ad0ba4),
+[`31ca519`](https://github.com/mite404/software-factory-test/commit/31ca519)). No live worker or
+reviewer run on these models is confirmed.

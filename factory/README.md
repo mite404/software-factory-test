@@ -1412,9 +1412,9 @@ accept unbound evidence. The live dogfood successor must retain that assessment 
 After the complete configured gate passes, the integrator grafts a required-review candidate into
 an isolated staging branch/worktree. A fast-forward retains its genuine SHA. The canonical checkout
 and dependents wait for a validated verdict bound to ticket, attempt, revision, base, and post-graft
-stage. OpenAI implementation workers get Fable 5.2/high; Anthropic workers get GPT-6 Astra/high.
-Unsupported providers fail visibly. The implementation worker's saved provider determines routing,
-not the coordinator's model or subsequently edited worker settings.
+stage. Read [ADR-019](../docs/adr.md#adr-019---a-separate-cold-thread-reviews-the-worker) before
+changing which model reviews. Unsupported providers fail visibly. The implementation worker's saved
+provider determines routing, not the coordinator's model or subsequently edited worker settings.
 
 The reviewer receives original requirements, staged code/callers, and coordinator gate evidence,
 never worker messages, insights, self-review, or prior reviewer opinions. It loads `ce-code-review`

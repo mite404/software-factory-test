@@ -48,3 +48,19 @@ review costs a full attempt each time it is missed; move it up a row's level whe
 | A reconcile with nothing new writes no event, incident or remote effect. | watchdog-ticket1 a1, F003 a2, watchdog-ticket3 a3 | Review only |
 | Update every doc, comment and guidance file that the change makes false. | F013 a1, F024 a1, watchdog-ticket3 a1 | Review only |
 | Derive test expectations from the spec, not from the code under test. | F003 a1, F018 a2, watchdog-ticket3 a2 | Review only |
+
+## Read the decision before changing these
+
+Tests can pass on a change the operator would reject. Read the entry first.
+
+- Which thread owns a ticket:
+  [ADR-001](docs/adr.md#adr-001---one-execution-thread-owns-one-ticket).
+- What wakes or advances the factory:
+  [ADR-003](docs/adr.md#adr-003---events-advance-work-schedules-recover-it), and for orb time
+  [ADR-017](docs/adr.md#adr-017---spend-orb-time-and-wakes-only-when-work-can-move).
+- What counts as accepted:
+  [ADR-005](docs/adr.md#adr-005---acceptance-belongs-to-a-verified-revision).
+- What a reviewer can reject:
+  [ADR-018](docs/adr.md#adr-018---from-attempt-three-only-critical-findings-reject).
+- Which model reviews:
+  [ADR-019](docs/adr.md#adr-019---a-separate-cold-thread-reviews-the-worker).
