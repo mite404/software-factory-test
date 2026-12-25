@@ -135,5 +135,13 @@ Run the shared preflight in `docs/v1-execution.md`. Baseline gates have not run 
 
 ## Notes
 
+The [fresh cold review][f011-review] on PR #71 head `de80bd7` returned `issues` on 2026-12-03.
+The gate and guard passed, including 364 tests. On that revision, the stage badges wrap at wide
+widths and linked badges sit above their neighbors. The builder link's accessible name repeats
+“thread.” No correctness bugs were reported. This box needs a passing review on a repaired
+candidate.
+
+[f011-review]: https://ampcode.com/threads/T-01a23a91-a3c3-74ed-90c9-e06d050d25ee
+
 v1-ticket23 also plans to keep the worker's identity separate from the reviewer's in the feed.
 Whichever ticket lands second reuses the first one's fields instead of adding its own.
