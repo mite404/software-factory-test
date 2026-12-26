@@ -6994,7 +6994,8 @@ test("four rejections park the worker, release only independent work and require
     base: revision,
   });
   expect(f.counts().creates).toBe(3);
-  expect(notices[0]).toContain("a diagnosis decision");
+  expect(notices[0]).toContain("needs no operator approval");
+  expect(notices[1]).not.toContain("needs no operator approval");
   expect(notices[1]).toContain("Attempt cap reached");
   expect(notices[1]).toContain("authenticated human confirmation");
 }, 30_000);

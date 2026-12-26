@@ -122,7 +122,10 @@ review feedback, or an answer to a question. Find its current stage and continue
    Denial, cancellation or changed state requires fresh inspection and confirmation. The original
    worker and checkpoint remain available, and the dashboard shows `blocked`.
    Inspect the failed reproductions and record the next repair decision
-   with `resume`, naming the ticket and the current `incident` ID from factory status. Compare the
+   with `resume`, naming the ticket and the current `incident` ID from factory status. Below attempt
+   four, do this yourself after a verification or review rejection, with a diagnosis covering every
+   finding. Do not wait for operator approval unless the repair needs changed requirements, scope or
+   permissions. Compare the
    incident's owner, attempt, base, and recovery action with the notice before deciding. Notices
    can repeat after ambiguous delivery. A stale notice is evidence to inspect, not a repair command.
    Read the static `lifecycle` section of control `status` for each kind's admitted actions and

@@ -487,7 +487,9 @@ Rejection at attempt four or later sets the run to `parked` and records one oper
 in the same transaction. Parking releases independent tickets; dependents still require `done`.
 Both blocked repairs and parked runs retain the original worker and repair checkpoint.
 The owning Foreman can call `resume` with `ticket`, the current `incident` ID, and a nonempty
-`decision` after inspecting the evidence. At attempt four or later, the plugin also requires a
+`decision` after inspecting the evidence. Below attempt four, the Foreman does this without
+operator approval after a verification or review rejection, unless the repair needs changed
+requirements, scope or permissions. At attempt four or later, the plugin also requires a
 human confirmation dialog (`requireHuman: true`). Model-supplied decision text is not approval.
 Before showing the dialog, the plugin runs the resume checks below without the coordinator lock.
 It returns any blocker to the Foreman by name, such as uncommitted changes in the worker worktree,
