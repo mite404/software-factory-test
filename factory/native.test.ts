@@ -10619,7 +10619,7 @@ test("setup preserves application files and disabled configuration across two re
       expect(before.status).toBe(1);
       expect(await Bun.file(join(root, ".factory.json")).exists()).toBe(false);
       const install = spawnSync("bun", args, { encoding: "utf8" });
-      expect(install.stderr).toBe("");
+      expect(install.stderr).toMatch(/^WARNING: backups are off\.[^\n]*\n$/);
       expect(install.status).toBe(0);
       const configPath = join(root, ".factory.json");
       const config = await Bun.file(configPath).json();

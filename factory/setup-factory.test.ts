@@ -346,6 +346,27 @@ test("installer writes a light lane with capacity 2 and refuses an unknown light
   }
 }, 60_000);
 
+async function checkBackupWarning(
+  path: string,
+  run: (flags?: string[]) => { status: number | null; stderr: string },
+) {
+  const warns = (flags: string[]) => {
+    const { status, stderr } = run(flags);
+    expect(status).toBe(0);
+    return stderr.includes("backups are off");
+  };
+  const modes = [[], ["--check"], ["--refresh"]];
+  expect(modes.map(warns)).toEqual([true, true, true]);
+  // A destination without permission still cannot back anything up.
+  const config = await Bun.file(path).json();
+  config.backup = { repository: "owner/private", projectKey: "fixture" };
+  await writeFile(path, JSON.stringify(config));
+  expect(warns(["--check"])).toBe(true);
+  config.permissions.backup = true;
+  await writeFile(path, JSON.stringify(config));
+  expect(modes.map(warns)).toEqual([false, false, false]);
+}
+
 test("refresh rebuilds only the adapter in two repositories", async () => {
   const home = await mkdtemp(join(tmpdir(), "factory-refresh-"));
   try {
@@ -381,19 +402,19 @@ test("refresh rebuilds only the adapter in two repositories", async () => {
           false,
         );
       }
-      expect(
-        run(
-          name === "first"
-            ? [
-                "--review",
-                "--setup",
-                "bun install --frozen-lockfile",
-                "--setup-timeout-ms",
-                "90000",
-              ]
-            : [],
-        ).status,
-      ).toBe(0);
+      const fresh = run(
+        name === "first"
+          ? [
+              "--review",
+              "--setup",
+              "bun install --frozen-lockfile",
+              "--setup-timeout-ms",
+              "90000",
+            ]
+          : [],
+      );
+      expect(fresh.status).toBe(0);
+      expect(fresh.stderr).toContain("backups are off");
       const plugin = join(root, ".amp/plugins/software-factory.js");
       let modes = 0;
       let dispose = () => {};
@@ -428,6 +449,7 @@ test("refresh rebuilds only the adapter in two repositories", async () => {
       dispose();
       expect(modes).toBe(1);
       const config = join(root, ".factory.json");
+      await checkBackupWarning(config, run);
       const saved = await Bun.file(config).json();
       expect(saved).toMatchObject({
         workerModel: "anthropic/claude-opus-5-6",

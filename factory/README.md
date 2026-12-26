@@ -1102,6 +1102,9 @@ Configure an existing private GitHub repository in the project definition with
 application publishing. Authenticate Git and `gh` through your existing credential mechanism.
 Do not put tokens in configuration or repository URLs. The destination must have a default branch
 with an initial commit. Setup does not provision it or grant backup permission.
+Setup, `--check` and `--refresh` warn on stderr while either setting is missing, because replacing
+the machine then loses the queue and run history. The warning changes no exit status.
+Granting permission does not schedule backups: each one runs only when requested as below.
 
 Run `bun factory/backup.ts /local/project/root`, or invoke the registered factory control tool with
 `action: "backup"`. For an explicitly authorized phase checkpoint, the owning Foreman calls the
