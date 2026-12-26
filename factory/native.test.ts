@@ -6994,7 +6994,8 @@ test("four rejections park the worker, release only independent work and require
     base: revision,
   });
   expect(f.counts().creates).toBe(3);
-  expect(notices[0]).toContain("a diagnosis decision");
+  expect(notices[0]).toContain("needs no operator approval");
+  expect(notices[1]).not.toContain("needs no operator approval");
   expect(notices[1]).toContain("Attempt cap reached");
   expect(notices[1]).toContain("authenticated human confirmation");
 }, 30_000);
@@ -10618,7 +10619,7 @@ test("setup preserves application files and disabled configuration across two re
       expect(before.status).toBe(1);
       expect(await Bun.file(join(root, ".factory.json")).exists()).toBe(false);
       const install = spawnSync("bun", args, { encoding: "utf8" });
-      expect(install.stderr).toBe("");
+      expect(install.stderr).toMatch(/^WARNING: backups are off\.[^\n]*\n$/);
       expect(install.status).toBe(0);
       const configPath = join(root, ".factory.json");
       const config = await Bun.file(configPath).json();

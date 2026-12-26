@@ -38,14 +38,14 @@ case "$1" in
   guard) guard ;;
   test)
     tests=$(touched_tests "$2")
-    [ -z "$tests" ] || bun test --only-failures $tests
+    [ -z "$tests" ] || bun test --timeout 20000 --only-failures $tests
     ;;
   full)
     bun run typecheck
     bun run lint:ci
     bun run format:check
     guard
-    bun test --only-failures
+    bun test --timeout 20000 --only-failures
     bun run fallow:ci
     ;;
   *)

@@ -487,7 +487,9 @@ Rejection at attempt four or later sets the run to `parked` and records one oper
 in the same transaction. Parking releases independent tickets; dependents still require `done`.
 Both blocked repairs and parked runs retain the original worker and repair checkpoint.
 The owning Foreman can call `resume` with `ticket`, the current `incident` ID, and a nonempty
-`decision` after inspecting the evidence. At attempt four or later, the plugin also requires a
+`decision` after inspecting the evidence. Below attempt four, the Foreman does this without
+operator approval after a verification or review rejection, unless the repair needs changed
+requirements, scope or permissions. At attempt four or later, the plugin also requires a
 human confirmation dialog (`requireHuman: true`). Model-supplied decision text is not approval.
 Before showing the dialog, the plugin runs the resume checks below without the coordinator lock.
 It returns any blocker to the Foreman by name, such as uncommitted changes in the worker worktree,
@@ -1100,6 +1102,9 @@ Configure an existing private GitHub repository in the project definition with
 application publishing. Authenticate Git and `gh` through your existing credential mechanism.
 Do not put tokens in configuration or repository URLs. The destination must have a default branch
 with an initial commit. Setup does not provision it or grant backup permission.
+Setup, `--check` and `--refresh` warn on stderr while either setting is missing, because replacing
+the machine then loses the queue and run history. The warning changes no exit status.
+Granting permission does not schedule backups: each one runs only when requested as below.
 
 Run `bun factory/backup.ts /local/project/root`, or invoke the registered factory control tool with
 `action: "backup"`. For an explicitly authorized phase checkpoint, the owning Foreman calls the
@@ -1460,8 +1465,9 @@ pass continues to cold review under the existing policy without spending a repai
 `gate-flaked` event records both paths as JSON fields `log` and `rerunLog`; review and acceptance
 evidence point to the passing rerun log. A second failure rejects once, says the gate failed twice,
 and quotes the second run with both log paths. Output text never decides whether a gate flaked.
-The repository's `bunfig.toml` preloads `factory/test-setup.ts`, which gives each test 20 seconds
-instead of Bun's default five seconds. Bun 1.4.4 does not read a `[test].timeout` setting.
+`bun run test` passes `--timeout 20000`, which gives each test 20 seconds instead of Bun's default
+five. Bun 1.4.4 does not read a `[test].timeout` setting, and the default that the preloaded
+`factory/test-setup.ts` sets reaches only the first test file of a run.
 
 A repair reruns the full gate and gets a fresh cold reviewer. Changed code or integration base
 blocks landing until revalidation; prior reports and worktrees remain available as evidence.
@@ -2306,12 +2312,13 @@ bun install --frozen-lockfile
 bun run lint:ci
 bun run typecheck
 bun run format:check
-bun test
+bun run test
 bun run fallow:ci
 ```
 
-Every `bun test` loads `factory/test-setup.ts` before loading test files. It keeps the 20 s
-default test timeout and takes an exclusive OS lock on `/tmp/software-factory-bun-test.lock`.
+Use `bun run test`, which gives every test file the 20 s test timeout. Every `bun test` loads
+`factory/test-setup.ts` first, which takes an exclusive OS lock on
+`/tmp/software-factory-bun-test.lock`.
 All checkouts on the machine share that path. The system `/usr/bin/flock` command must be installed.
 The Bun process holds the file descriptor, so exit or SIGKILL releases the lock. Do not delete
 the lock file; its stored PID can be stale when no run holds the lock.

@@ -96,6 +96,14 @@ async function requireInstalledPolicy(root: string, pluginPath: string) {
     );
 }
 
+// State lives only in this checkout's Git directory, so a replaced machine loses it.
+function warnWithoutBackup(config: Awaited<ReturnType<typeof configuration>>) {
+  if (config.backup && config.backupAllowed) return;
+  process.stderr.write(
+    "WARNING: backups are off. Replacing this machine loses the factory's queue and run history. Set backup and permissions.backup in the definition, then run factory/backup.ts regularly; nothing runs it automatically.\n",
+  );
+}
+
 async function checkOrReuse(root: string, pluginPath: string, check: boolean) {
   if (!check && !hasDefinition(root)) return false;
   const config = await configuration(root);
@@ -106,6 +114,7 @@ async function checkOrReuse(root: string, pluginPath: string, check: boolean) {
       ? "FILES OK; loaded policy UNVERIFIED. Call policy-status in the owner runtime.\n"
       : "SETUP UNCHANGED\n",
   );
+  warnWithoutBackup(config);
   return true;
 }
 
@@ -477,6 +486,7 @@ async function main() {
     await installDashboard(root, dashboard);
     await installServices(root, services);
     await excludeGenerated(root);
+    warnWithoutBackup(await configuration(root));
     return;
   }
   const config = {
@@ -519,6 +529,7 @@ async function main() {
     process.stdout.write(
       "SETUP OK; execution disabled. Review .factory.json and .factory-tickets.json.\n",
     );
+    warnWithoutBackup(await configuration(root));
   }
   await install();
 }
