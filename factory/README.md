@@ -1465,8 +1465,9 @@ pass continues to cold review under the existing policy without spending a repai
 `gate-flaked` event records both paths as JSON fields `log` and `rerunLog`; review and acceptance
 evidence point to the passing rerun log. A second failure rejects once, says the gate failed twice,
 and quotes the second run with both log paths. Output text never decides whether a gate flaked.
-The repository's `bunfig.toml` preloads `factory/test-setup.ts`, which gives each test 20 seconds
-instead of Bun's default five seconds. Bun 1.4.4 does not read a `[test].timeout` setting.
+`bun run test` passes `--timeout 20000`, which gives each test 20 seconds instead of Bun's default
+five. Bun 1.4.4 does not read a `[test].timeout` setting, and the default that the preloaded
+`factory/test-setup.ts` sets reaches only the first test file of a run.
 
 A repair reruns the full gate and gets a fresh cold reviewer. Changed code or integration base
 blocks landing until revalidation; prior reports and worktrees remain available as evidence.
@@ -2311,12 +2312,13 @@ bun install --frozen-lockfile
 bun run lint:ci
 bun run typecheck
 bun run format:check
-bun test
+bun run test
 bun run fallow:ci
 ```
 
-Every `bun test` loads `factory/test-setup.ts` before loading test files. It keeps the 20 s
-default test timeout and takes an exclusive OS lock on `/tmp/software-factory-bun-test.lock`.
+Use `bun run test`, which gives every test file the 20 s test timeout. Every `bun test` loads
+`factory/test-setup.ts` first, which takes an exclusive OS lock on
+`/tmp/software-factory-bun-test.lock`.
 All checkouts on the machine share that path. The system `/usr/bin/flock` command must be installed.
 The Bun process holds the file descriptor, so exit or SIGKILL releases the lock. Do not delete
 the lock file; its stored PID can be stale when no run holds the lock.
